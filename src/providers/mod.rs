@@ -4,6 +4,7 @@ pub mod balances;
 pub mod copilot;
 pub mod gemini;
 pub mod openai;
+pub mod poe;
 
 use crate::config::AccountConfig;
 use crate::models::{ProviderKind, UsageSnapshot};
@@ -31,6 +32,7 @@ pub async fn fetch_account_usage(client: &Client, account: &AccountConfig) -> Us
         ProviderKind::Moonshot => balances::fetch_moonshot(client, account, now).await,
         ProviderKind::Siliconflow => balances::fetch_siliconflow(client, account, now).await,
         ProviderKind::GithubCopilot => copilot::fetch(client, account, now).await,
+        ProviderKind::Poe => poe::fetch(client, account, now).await,
     }
 }
 
@@ -143,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_catalog_covers_all_12_variants() {
-        assert_eq!(ProviderKind::all_info().len(), 12);
+    fn provider_catalog_covers_all_13_variants() {
+        assert_eq!(ProviderKind::all_info().len(), 13);
     }
 }

@@ -15,7 +15,9 @@ pub enum ProviderKind {
     Xai,
     Moonshot,
     Siliconflow,
+    #[serde(alias = "copilot", alias = "github-copilot")]
     GithubCopilot,
+    Poe,
 }
 
 impl std::fmt::Display for ProviderKind {
@@ -39,6 +41,7 @@ impl ProviderKind {
             Self::Moonshot => "moonshot",
             Self::Siliconflow => "siliconflow",
             Self::GithubCopilot => "github_copilot",
+            Self::Poe => "poe",
         }
     }
 
@@ -101,8 +104,13 @@ impl ProviderKind {
             },
             ProviderInfo {
                 provider: Self::GithubCopilot,
-                method: "GET https://api.github.com/copilot_internal/user",
-                required_auth: "token (+ optional api_base)",
+                method: "CLI `omp usage --provider github-copilot --json` or GET /copilot_internal/user (+ PAT billing fallback)",
+                required_auth: "mode=\"omp\" (default when token omitted) or token / COPILOT_GITHUB_TOKEN (+ optional enterprise_url)",
+            },
+            ProviderInfo {
+                provider: Self::Poe,
+                method: "GET https://api.poe.com/usage/{current_balance,points_history} (or `omp usage --provider poe --json`)",
+                required_auth: "api_key (env:POE_API_KEY or .config:POE_API_KEY; optional point_limit)",
             },
         ]
     }

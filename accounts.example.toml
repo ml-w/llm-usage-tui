@@ -143,3 +143,15 @@ cache_ttl_secs = 300
 [accounts.auth]
 token = "env:GITHUB_COPILOT_TOKEN"
 # api_base = "https://api.github.com" # override for GitHub Enterprise
+
+# ── Poe API Points Balance & 30-Day Query History ────────────────────────────
+[[accounts]]
+id = "poe-main"
+provider = "poe"
+label = "Poe Points"
+enabled = false
+cache_ttl_secs = 120
+
+[accounts.auth]
+api_key = "env:POE_API_KEY"
+# point_limit = 1000000   # Optional: set your plan cap to render a % quota bar

@@ -36,6 +36,7 @@ const ALL_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::Moonshot,
     ProviderKind::Siliconflow,
     ProviderKind::GithubCopilot,
+    ProviderKind::Poe,
 ];
 
 #[derive(Clone)]
@@ -108,7 +109,8 @@ impl AddAccountForm {
             ProviderKind::Xai => ("management_key", "env:XAI_MANAGEMENT_KEY"),
             ProviderKind::Moonshot => ("api_key", "env:MOONSHOT_API_KEY"),
             ProviderKind::Siliconflow => ("api_key", "env:SILICONFLOW_API_KEY"),
-            ProviderKind::GithubCopilot => ("token", "env:GITHUB_COPILOT_TOKEN"),
+            ProviderKind::GithubCopilot => ("mode", "omp"),
+            ProviderKind::Poe => ("api_key", "env:POE_API_KEY"),
         };
         self.auth_key = key.to_string();
         self.auth_value = val.to_string();
@@ -882,11 +884,20 @@ fn summarize_metric(snap: &UsageSnapshot) -> String {
         }
     }
     if let Some(b) = snap.balances.first() {
+        let is_int_unit = matches!(b.currency.as_str(), "POINTS" | "AI_CREDITS");
         if let Some(rem) = b.remaining {
-            return format!("{:.2} {} rem", rem, b.currency);
+            return if is_int_unit && rem.fract() == 0.0 {
+                format!("{rem:.0} {} rem", b.currency)
+            } else {
+                format!("{rem:.2} {} rem", b.currency)
+            };
         }
         if let Some(used) = b.used {
-            return format!("{:.2} {} spent", used, b.currency);
+            return if is_int_unit && used.fract() == 0.0 {
+                format!("{used:.0} {} spent", b.currency)
+            } else {
+                format!("{used:.2} {} spent", b.currency)
+            };
         }
     }
     if let Some(t) = &snap.tokens {
