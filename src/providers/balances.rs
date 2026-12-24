@@ -1,8 +1,8 @@
-use reqwest::Client;
-use serde_json::json;
 use crate::config::AccountConfig;
 use crate::models::{BalanceInfo, ProviderKind, QuotaWindow, UsageSnapshot};
 use crate::providers::{parse_json_response, value_as_f64};
+use reqwest::Client;
+use serde_json::json;
 
 /// OpenRouter credits: `GET https://openrouter.ai/api/v1/credits`
 pub async fn fetch_openrouter(

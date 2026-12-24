@@ -1,10 +1,10 @@
-use reqwest::Client;
-use serde_json::{json, Value};
 use crate::config::AccountConfig;
 use crate::models::{BalanceInfo, ProviderKind, QuotaWindow, TokenUsage, UsageSnapshot};
 use crate::providers::{
     now_unix_secs, parse_json_response, read_json_token, unix_to_rfc3339, value_as_f64,
 };
+use reqwest::Client;
+use serde_json::{json, Value};
 
 const ANTHROPIC_USAGE_URL: &str =
     "https://api.anthropic.com/v1/organizations/usage_report/messages";
@@ -68,18 +68,14 @@ pub async fn fetch_admin(client: &Client, account: &AccountConfig, now: String) 
 
     let (usage_res, cost_res) = tokio::join!(usage_fut, cost_fut);
 
-    if usage_res.is_err() && cost_res.is_err() {
+    if let (Err(u_err), Err(c_err)) = (&usage_res, &cost_res) {
         return UsageSnapshot::err(
             account.id.clone(),
             ProviderKind::Anthropic,
             account.effective_label(),
             method,
             now,
-            format!(
-                "usage: {}; cost: {}",
-                usage_res.unwrap_err(),
-                cost_res.unwrap_err()
-            ),
+            format!("usage: {u_err}; cost: {c_err}"),
         );
     }
 
@@ -101,12 +97,16 @@ pub async fn fetch_admin(client: &Client, account: &AccountConfig, now: String) 
                 for b in buckets {
                     if let Some(results) = b.get("results").and_then(|v| v.as_array()) {
                         for r in results {
-                            input_tokens +=
-                                r.get("uncached_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            input_tokens += r
+                                .get("uncached_input_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
                             output_tokens +=
                                 r.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            cached_read +=
-                                r.get("cache_read_input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            cached_read += r
+                                .get("cache_read_input_tokens")
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0);
                         }
                     }
                 }

@@ -1,10 +1,10 @@
-use reqwest::Client;
-use serde_json::{json, Value};
 use crate::config::AccountConfig;
 use crate::models::{BalanceInfo, ProviderKind, QuotaWindow, TokenUsage, UsageSnapshot};
 use crate::providers::{
     now_unix_secs, parse_json_response, read_json_token, unix_to_rfc3339, value_as_f64,
 };
+use reqwest::Client;
+use serde_json::{json, Value};
 
 const OPENAI_COSTS_URL: &str = "https://api.openai.com/v1/organization/costs";
 const OPENAI_USAGE_URL: &str = "https://api.openai.com/v1/organization/usage/completions";
@@ -66,18 +66,14 @@ pub async fn fetch_admin(client: &Client, account: &AccountConfig, now: String) 
 
     let (costs_res, usage_res) = tokio::join!(costs_fut, usage_fut);
 
-    if costs_res.is_err() && usage_res.is_err() {
+    if let (Err(c_err), Err(u_err)) = (&costs_res, &usage_res) {
         return UsageSnapshot::err(
             account.id.clone(),
             ProviderKind::Openai,
             account.effective_label(),
             method,
             now,
-            format!(
-                "costs: {}; usage: {}",
-                costs_res.unwrap_err(),
-                usage_res.unwrap_err()
-            ),
+            format!("costs: {c_err}; usage: {u_err}"),
         );
     }
 
@@ -97,8 +93,10 @@ pub async fn fetch_admin(client: &Client, account: &AccountConfig, now: String) 
                 for b in buckets {
                     if let Some(results) = b.get("results").and_then(|v| v.as_array()) {
                         for r in results {
-                            if let Some(val) =
-                                r.get("amount").and_then(|a| a.get("value")).and_then(value_as_f64)
+                            if let Some(val) = r
+                                .get("amount")
+                                .and_then(|a| a.get("value"))
+                                .and_then(value_as_f64)
                             {
                                 total_usd += val;
                             }
@@ -127,8 +125,10 @@ pub async fn fetch_admin(client: &Client, account: &AccountConfig, now: String) 
                 for b in buckets {
                     if let Some(results) = b.get("results").and_then(|v| v.as_array()) {
                         for r in results {
-                            input_tokens += r.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                            output_tokens += r.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            input_tokens +=
+                                r.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                            output_tokens +=
+                                r.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                             cached_tokens += r
                                 .get("input_cached_tokens")
                                 .and_then(|v| v.as_u64())
@@ -277,7 +277,11 @@ fn parse_codex_window(name: &str, v: &Value) -> Option<QuotaWindow> {
         .get("reset_at")
         .and_then(|r| r.as_i64())
         .map(unix_to_rfc3339)
-        .or_else(|| v.get("reset_at").and_then(|r| r.as_str()).map(ToString::to_string));
+        .or_else(|| {
+            v.get("reset_at")
+                .and_then(|r| r.as_str())
+                .map(ToString::to_string)
+        });
 
     Some(QuotaWindow {
         name: name.to_string(),

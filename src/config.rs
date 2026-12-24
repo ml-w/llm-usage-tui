@@ -1,7 +1,7 @@
+use crate::models::{AccountSummary, ProviderKind};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use serde::{Deserialize, Serialize};
-use crate::models::{AccountSummary, ProviderKind};
 
 fn default_true() -> bool {
     true
@@ -62,8 +62,9 @@ impl AccountConfig {
             .as_str()
             .ok_or_else(|| format!("auth.{key} must be a string"))?;
         if let Some(var_name) = raw.strip_prefix("env:") {
-            let resolved = std::env::var(var_name)
-                .map_err(|_| format!("environment variable `{var_name}` (for auth.{key}) is not set"))?;
+            let resolved = std::env::var(var_name).map_err(|_| {
+                format!("environment variable `{var_name}` (for auth.{key}) is not set")
+            })?;
             Ok(Some(resolved))
         } else {
             Ok(Some(raw.to_string()))
@@ -112,7 +113,11 @@ pub struct UpsertAccountRequest {
 impl UpsertAccountRequest {
     pub fn into_account_config(self) -> Result<AccountConfig, String> {
         let id = self.id.trim().to_string();
-        if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        if id.is_empty()
+            || !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
             return Err("account `id` must be non-empty and use only [A-Za-z0-9_-]".to_string());
         }
         let mut auth = BTreeMap::new();
@@ -144,7 +149,8 @@ fn json_to_toml_value(v: serde_json::Value) -> Option<toml::Value> {
             }
         }
         serde_json::Value::Array(arr) => {
-            let converted: Option<Vec<toml::Value>> = arr.into_iter().map(json_to_toml_value).collect();
+            let converted: Option<Vec<toml::Value>> =
+                arr.into_iter().map(json_to_toml_value).collect();
             converted.map(toml::Value::Array)
         }
         serde_json::Value::Object(map) => {
@@ -169,8 +175,8 @@ pub fn load_config(path: &Path) -> Result<ConfigFile, String> {
 
 /// Atomically persists the config file (write temp file + rename).
 pub fn save_config(path: &Path, cfg: &ConfigFile) -> Result<(), String> {
-    let serialized = toml::to_string_pretty(cfg)
-        .map_err(|e| format!("failed to serialize config: {e}"))?;
+    let serialized =
+        toml::to_string_pretty(cfg).map_err(|e| format!("failed to serialize config: {e}"))?;
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)

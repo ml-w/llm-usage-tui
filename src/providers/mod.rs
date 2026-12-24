@@ -5,11 +5,11 @@ pub mod copilot;
 pub mod gemini;
 pub mod openai;
 
-use std::time::{SystemTime, UNIX_EPOCH};
-use reqwest::Client;
-use serde_json::Value;
 use crate::config::AccountConfig;
 use crate::models::{ProviderKind, UsageSnapshot};
+use reqwest::Client;
+use serde_json::Value;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Dispatches a usage query to the correct provider adapter.
 /// To add a new provider:
@@ -120,10 +120,7 @@ pub fn read_json_token(path: &str, candidate_paths: &[&[&str]]) -> Result<String
             }
         }
     }
-    Err(format!(
-        "no access token found in {}",
-        expanded.display()
-    ))
+    Err(format!("no access token found in {}", expanded.display()))
 }
 
 #[cfg(test)]

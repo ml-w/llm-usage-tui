@@ -1,7 +1,7 @@
+use crate::models::UsageSnapshot;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
-use crate::models::UsageSnapshot;
 
 struct CacheEntry {
     snapshot: UsageSnapshot,

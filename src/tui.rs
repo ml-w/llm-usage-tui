@@ -40,8 +40,13 @@ const ALL_PROVIDERS: &[ProviderKind] = &[
 
 #[derive(Clone)]
 pub enum TuiSource {
-    Local { config_path: PathBuf },
-    Remote { base_url: String, api_key: Option<String> },
+    Local {
+        config_path: PathBuf,
+    },
+    Remote {
+        base_url: String,
+        api_key: Option<String>,
+    },
 }
 
 impl TuiSource {
@@ -339,12 +344,8 @@ async fn run_event_loop(
             .draw(|f| draw_ui(f, app))
             .map_err(|e| format!("terminal draw failed: {e}"))?;
 
-        if event::poll(Duration::from_millis(100))
-            .map_err(|e| format!("event poll failed: {e}"))?
-        {
-            if let Event::Key(key) =
-                event::read().map_err(|e| format!("event read failed: {e}"))?
-            {
+        if event::poll(Duration::from_millis(100)).map_err(|e| format!("event poll failed: {e}"))? {
+            if let Event::Key(key) = event::read().map_err(|e| format!("event read failed: {e}"))? {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
@@ -486,12 +487,18 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
         Span::raw(format!("  {}  ", app.source.display_label())),
         Span::styled(
             format!("OK:{ok_count} "),
-            Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!("ERR:{err_count} "),
             Style::default()
-                .fg(if err_count > 0 { Color::Red } else { Color::DarkGray })
+                .fg(if err_count > 0 {
+                    Color::Red
+                } else {
+                    Color::DarkGray
+                })
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
@@ -513,13 +520,19 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_accounts_table(f: &mut Frame, area: Rect, app: &mut App) {
     let visible = app.visible_snapshots();
-    let header = Row::new(["Account", "Provider", "Status", "Usage / Balance", "Reset / Period"])
-        .style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-        .bottom_margin(1);
+    let header = Row::new([
+        "Account",
+        "Provider",
+        "Status",
+        "Usage / Balance",
+        "Reset / Period",
+    ])
+    .style(
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )
+    .bottom_margin(1);
 
     let rows: Vec<Row> = visible
         .iter()
@@ -583,10 +596,7 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App) {
             ),
             Span::raw("   "),
             Span::styled("Provider: ", Style::default().fg(Color::DarkGray)),
-            Span::styled(
-                snap.provider.as_str(),
-                Style::default().fg(Color::Cyan),
-            ),
+            Span::styled(snap.provider.as_str(), Style::default().fg(Color::Cyan)),
         ]));
         if let Some(plan) = &snap.plan {
             lines.push(Line::from(vec![
@@ -622,7 +632,9 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App) {
         if !snap.quotas.is_empty() {
             lines.push(Line::from(Span::styled(
                 "Quota Windows:",
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
             )));
             for q in &snap.quotas {
                 let rem = q.remaining_percent.unwrap_or(0.0);
@@ -653,7 +665,9 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App) {
         if !snap.balances.is_empty() {
             lines.push(Line::from(Span::styled(
                 "Balances / Spend:",
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
             )));
             for b in &snap.balances {
                 let mut parts = Vec::new();
@@ -677,7 +691,9 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App) {
         if let Some(tok) = &snap.tokens {
             lines.push(Line::from(Span::styled(
                 "Token Usage:",
-                Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::from(format!(
                 "  In: {}   Out: {}",
@@ -761,11 +777,7 @@ fn draw_add_modal(f: &mut Frame, form: &AddAccountForm) {
     let mut lines = vec![
         Line::raw(""),
         field_row(0, "Account ID", form.id.clone()),
-        field_row(
-            1,
-            "Provider",
-            format!("◀ {} ▶", form.provider().as_str()),
-        ),
+        field_row(1, "Provider", format!("◀ {} ▶", form.provider().as_str())),
         field_row(2, "Label", form.label.clone()),
         field_row(3, "Auth Key", form.auth_key.clone()),
         field_row(4, "Auth Value", form.auth_value.clone()),
@@ -898,11 +910,8 @@ async fn fetch_all_snapshots(
     match source {
         TuiSource::Local { config_path } => {
             let cfg = load_config(config_path)?;
-            let accounts: Vec<AccountConfig> = cfg
-                .accounts
-                .into_iter()
-                .filter(|a| a.enabled)
-                .collect();
+            let accounts: Vec<AccountConfig> =
+                cfg.accounts.into_iter().filter(|a| a.enabled).collect();
             let mut set = JoinSet::new();
             for (idx, acc) in accounts.into_iter().enumerate() {
                 let c = http.clone();
@@ -944,10 +953,9 @@ async fn fetch_all_snapshots(
                 .and_then(|v| v.as_str())
                 .map(ToString::to_string)
                 .unwrap_or_else(now_rfc3339);
-            let snaps: Vec<UsageSnapshot> = serde_json::from_value(
-                body.get("accounts").cloned().unwrap_or_else(|| json!([])),
-            )
-            .map_err(|e| format!("failed to decode accounts: {e}"))?;
+            let snaps: Vec<UsageSnapshot> =
+                serde_json::from_value(body.get("accounts").cloned().unwrap_or_else(|| json!([])))
+                    .map_err(|e| format!("failed to decode accounts: {e}"))?;
             Ok((snaps, queried_at))
         }
     }

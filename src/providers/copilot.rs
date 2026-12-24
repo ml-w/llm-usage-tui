@@ -1,7 +1,7 @@
-use reqwest::Client;
 use crate::config::AccountConfig;
 use crate::models::{ProviderKind, QuotaWindow, UsageSnapshot};
 use crate::providers::{parse_json_response, value_as_f64};
+use reqwest::Client;
 
 /// Queries GitHub Copilot quota via `GET {api_base}/copilot_internal/user`.
 pub async fn fetch(client: &Client, account: &AccountConfig, now: String) -> UsageSnapshot {
@@ -110,7 +110,11 @@ pub async fn fetch(client: &Client, account: &AccountConfig, now: String) -> Usa
                 } else {
                     pct_remaining.map(|p| (100.0 - p).clamp(0.0, 100.0))
                 },
-                remaining_percent: if unlimited { Some(100.0) } else { pct_remaining },
+                remaining_percent: if unlimited {
+                    Some(100.0)
+                } else {
+                    pct_remaining
+                },
                 used,
                 limit: entitlement,
                 unit: Some(if unlimited { "unlimited" } else { "requests" }.to_string()),

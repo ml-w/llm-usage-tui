@@ -13,13 +13,12 @@ jobs:
     name: Clippy (TUI & Headless)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Check formatting (advisory)
-        continue-on-error: true
+      - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Clippy (default features / TUI)
         run: cargo clippy --all-targets -- -D warnings
@@ -34,7 +33,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Unit tests (default features)

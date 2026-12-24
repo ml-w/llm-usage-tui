@@ -33,7 +33,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             ext: ".exe"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -57,7 +57,7 @@ jobs:
           else
             (cd dist && shasum -a 256 "$(basename "$OUT")" > "$(basename "$OUT").sha256")
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: llm-usage-server-${{ matrix.target }}
           path: dist/*

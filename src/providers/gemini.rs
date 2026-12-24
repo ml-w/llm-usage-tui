@@ -1,10 +1,10 @@
-use reqwest::Client;
-use serde_json::{json, Value};
 use crate::config::AccountConfig;
 use crate::models::{ProviderKind, QuotaWindow, TokenUsage, UsageSnapshot};
 use crate::providers::{
     now_unix_secs, parse_json_response, read_json_token, unix_to_rfc3339, value_as_f64,
 };
+use reqwest::Client;
+use serde_json::{json, Value};
 
 const CODE_ASSIST_QUOTA_URL: &str =
     "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota";
@@ -31,7 +31,9 @@ pub async fn fetch(client: &Client, account: &AccountConfig, now: String) -> Usa
             account.effective_label(),
             "gemini",
             now,
-            format!("unsupported gemini auth.mode `{other}` (use `code_assist` or `cloud_monitoring`)"),
+            format!(
+                "unsupported gemini auth.mode `{other}` (use `code_assist` or `cloud_monitoring`)"
+            ),
         ),
     }
 }
@@ -258,7 +260,11 @@ fn resolve_gemini_token(account: &AccountConfig) -> Result<String, String> {
         .unwrap_or_else(|| "~/.gemini/oauth_creds.json".to_string());
     read_json_token(
         &path,
-        &[&["access_token"], &["accessToken"], &["token", "access_token"]],
+        &[
+            &["access_token"],
+            &["accessToken"],
+            &["token", "access_token"],
+        ],
     )
 }
 

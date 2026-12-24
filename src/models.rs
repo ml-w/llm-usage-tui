@@ -18,6 +18,12 @@ pub enum ProviderKind {
     GithubCopilot,
 }
 
+impl std::fmt::Display for ProviderKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 impl ProviderKind {
     pub fn as_str(&self) -> &'static str {
         match self {

@@ -1,11 +1,11 @@
-use std::time::Duration;
-use reqwest::Client;
-use serde_json::{json, Value};
-use tokio::process::Command;
-use tokio::time::timeout;
 use crate::config::AccountConfig;
 use crate::models::{BalanceInfo, ProviderKind, QuotaWindow, UsageSnapshot};
 use crate::providers::{parse_json_response, value_as_f64};
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::time::Duration;
+use tokio::process::Command;
+use tokio::time::timeout;
 
 const FETCH_MODELS_URL: &str =
     "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
@@ -240,9 +240,7 @@ async fn fetch_via_oauth(client: &Client, account: &AccountConfig, now: String) 
     if let Some(models) = json.get("models").and_then(|v| v.as_object()) {
         for (model_id, info) in models {
             let quota_info = info.get("quotaInfo").unwrap_or(info);
-            let remaining_frac = quota_info
-                .get("remainingFraction")
-                .and_then(value_as_f64);
+            let remaining_frac = quota_info.get("remainingFraction").and_then(value_as_f64);
             let resets_at = quota_info
                 .get("resetTime")
                 .and_then(|v| v.as_str())
@@ -330,7 +328,8 @@ fn parse_quota_object(fallback_name: Option<&str>, item: &Value) -> Option<Quota
     Some(QuotaWindow {
         name,
         used_percent: used_pct,
-        remaining_percent: remaining_pct.or_else(|| used_pct.map(|u| (100.0 - u).clamp(0.0, 100.0))),
+        remaining_percent: remaining_pct
+            .or_else(|| used_pct.map(|u| (100.0 - u).clamp(0.0, 100.0))),
         used: obj.get("used").and_then(value_as_f64),
         limit: obj.get("limit").and_then(value_as_f64),
         unit: Some("percent".to_string()),

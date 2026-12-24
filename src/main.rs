@@ -224,7 +224,9 @@ async fn list_accounts(
 ) -> Result<Json<Vec<AccountSummary>>, ApiError> {
     authorize(&state, &headers)?;
     let cfg = state.config.read().await;
-    Ok(Json(cfg.accounts.iter().map(AccountConfig::summary).collect()))
+    Ok(Json(
+        cfg.accounts.iter().map(AccountConfig::summary).collect(),
+    ))
 }
 
 async fn upsert_account(
@@ -346,7 +348,9 @@ async fn query_single_usage(
     }
     .ok_or_else(|| err_response(StatusCode::NOT_FOUND, format!("account `{id}` not found")))?;
 
-    Ok(Json(fetch_or_cached(&state, &account, params.refresh).await))
+    Ok(Json(
+        fetch_or_cached(&state, &account, params.refresh).await,
+    ))
 }
 
 async fn fetch_or_cached(
