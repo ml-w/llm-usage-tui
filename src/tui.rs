@@ -559,11 +559,11 @@ fn draw_accounts_table(f: &mut Frame, area: Rect, app: &mut App) {
         .collect();
 
     let widths = [
-        Constraint::Percentage(22),
-        Constraint::Percentage(18),
-        Constraint::Length(5),
-        Constraint::Percentage(33),
-        Constraint::Percentage(22),
+        Constraint::Percentage(21),
+        Constraint::Percentage(16),
+        Constraint::Length(7),
+        Constraint::Percentage(35),
+        Constraint::Percentage(21),
     ];
 
     let table = Table::new(rows, widths)
@@ -646,9 +646,9 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App) {
                 } else {
                     Color::Red
                 };
-                let short_name: String = q.name.chars().take(16).collect();
+                let short_name: String = q.name.chars().take(20).collect();
                 lines.push(Line::from(vec![
-                    Span::raw(format!("  {short_name:<16} ")),
+                    Span::raw(format!("  {short_name:<20} ")),
                     Span::styled(bar, Style::default().fg(color)),
                     Span::raw(format!(" {:>5.1}% left", rem)),
                 ]));
@@ -859,10 +859,26 @@ fn render_bar(remaining_pct: f64, width: usize) -> String {
     format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
 }
 
+fn primary_quota(snap: &UsageSnapshot) -> Option<&crate::models::QuotaWindow> {
+    snap.quotas
+        .iter()
+        .filter(|q| q.remaining_percent.is_some())
+        .min_by(|a, b| {
+            a.remaining_percent
+                .unwrap_or(100.0)
+                .partial_cmp(&b.remaining_percent.unwrap_or(100.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .or_else(|| snap.quotas.first())
+}
+
 fn summarize_metric(snap: &UsageSnapshot) -> String {
-    if let Some(q) = snap.quotas.first() {
+    if let Some(q) = primary_quota(snap) {
         if let Some(rem) = q.remaining_percent {
             return format!("{} {:>4.0}% left", render_bar(rem, 8), rem);
+        }
+        if let (Some(u), Some(l)) = (q.used, q.limit) {
+            return format!("{u:.0}/{l:.0}");
         }
     }
     if let Some(b) = snap.balances.first() {
@@ -886,7 +902,7 @@ fn summarize_metric(snap: &UsageSnapshot) -> String {
 }
 
 fn summarize_reset(snap: &UsageSnapshot) -> String {
-    if let Some(q) = snap.quotas.first() {
+    if let Some(q) = primary_quota(snap) {
         if let Some(r) = &q.resets_at {
             if r.len() >= 16 && r.as_bytes()[10] == b'T' {
                 return format!("{} {}", &r[5..10], &r[11..16]);
