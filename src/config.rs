@@ -1,7 +1,12 @@
-use crate::models::{AccountSummary, ProviderKind};
-use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::custom_config::{
+    read_bearer_from_dot_config, resolve_candidate_path, CustomEndpointSpec,
+};
+use crate::models::{AccountSummary, ProviderKind};
 
 fn default_true() -> bool {
     true
@@ -28,9 +33,12 @@ pub struct AccountConfig {
     #[serde(default = "default_cache_ttl")]
     pub cache_ttl_secs: u64,
     /// Provider-specific authentication & options map.
-    /// String values prefixed with `env:` resolve from the named environment variable.
+    /// String values prefixed with `env:` resolve from the named environment variable;
+    /// values prefixed with `.config:` (or `.config`) resolve from the plain-text `.config` file.
     #[serde(default)]
     pub auth: BTreeMap<String, toml::Value>,
+    #[serde(skip)]
+    pub base_dir: Option<PathBuf>,
 }
 
 impl AccountConfig {
@@ -53,7 +61,23 @@ impl AccountConfig {
         }
     }
 
-    /// Reads an auth string field and resolves `env:VAR_NAME` references.
+    /// Reads an auth string field verbatim without resolving `env:` or `.config:` indirection.
+    pub fn auth_raw_str(&self, key: &str) -> Result<Option<String>, String> {
+        let Some(val) = self.auth.get(key) else {
+            return Ok(None);
+        };
+        let raw = val
+            .as_str()
+            .ok_or_else(|| format!("auth.{key} must be a string"))?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(trimmed.to_string()))
+        }
+    }
+
+    /// Reads an auth string field and resolves `env:VAR_NAME` or `.config:KEY_NAME` references.
     pub fn auth_str(&self, key: &str) -> Result<Option<String>, String> {
         let Some(val) = self.auth.get(key) else {
             return Ok(None);
@@ -66,9 +90,38 @@ impl AccountConfig {
                 format!("environment variable `{var_name}` (for auth.{key}) is not set")
             })?;
             Ok(Some(resolved))
+        } else if let Some(cfg_key) = raw
+            .strip_prefix(".config:")
+            .or_else(|| raw.strip_prefix("config:"))
+        {
+            let dot_cfg = self.resolve_dot_config_file();
+            let resolved = read_bearer_from_dot_config(&dot_cfg, cfg_key.trim())?;
+            Ok(Some(resolved))
+        } else if raw.trim() == ".config" {
+            let dot_cfg = self.resolve_dot_config_file();
+            let cfg_key = self
+                .auth_raw_str("credential_key")?
+                .unwrap_or_else(|| "BEARER_TOKEN".to_string());
+            let resolved = read_bearer_from_dot_config(&dot_cfg, &cfg_key)?;
+            Ok(Some(resolved))
         } else {
             Ok(Some(raw.to_string()))
         }
+    }
+
+    fn resolve_dot_config_file(&self) -> PathBuf {
+        let file_name = self
+            .auth
+            .get("credential_file")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(".config");
+        let mut bases: Vec<&Path> = Vec::new();
+        if let Some(b) = self.base_dir.as_deref() {
+            bases.push(b);
+        }
+        bases.push(Path::new("."));
+        resolve_candidate_path(file_name, &bases)
     }
 
     pub fn require_auth_str(&self, key: &str) -> Result<String, String> {
@@ -133,6 +186,7 @@ impl UpsertAccountRequest {
             enabled: self.enabled,
             cache_ttl_secs: self.cache_ttl_secs,
             auth,
+            base_dir: None,
         })
     }
 }
@@ -165,12 +219,58 @@ fn json_to_toml_value(v: serde_json::Value) -> Option<toml::Value> {
 }
 
 pub fn load_config(path: &Path) -> Result<ConfigFile, String> {
-    if !path.exists() {
-        return Ok(ConfigFile::default());
+    let base_dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let mut cfg = if !path.exists() {
+        ConfigFile::default()
+    } else {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        toml::from_str(&text).map_err(|e| format!("failed to parse {}: {e}", path.display()))?
+    };
+
+    for acc in &mut cfg.accounts {
+        acc.base_dir = Some(base_dir.clone());
     }
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    toml::from_str(&text).map_err(|e| format!("failed to parse {}: {e}", path.display()))
+
+    // Auto-discover standalone plain-text `endpoints/*.conf` files (ignoring `*.example.conf`)
+    // that are not already declared in `accounts.toml`.
+    let endpoints_dir = base_dir.join("endpoints");
+    if let Ok(entries) = std::fs::read_dir(&endpoints_dir) {
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|de| de.path()))
+            .filter(|p| {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                name.ends_with(".conf")
+                    && !name.ends_with(".example.conf")
+                    && !name.starts_with('.')
+            })
+            .collect();
+        paths.sort();
+
+        for ep_path in paths {
+            if let Ok(spec) = CustomEndpointSpec::load_from_file(&ep_path) {
+                if spec.validate().is_ok() && !cfg.accounts.iter().any(|a| a.id == spec.id.trim()) {
+                    let rel = format!(
+                        "endpoints/{}",
+                        ep_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or_default()
+                    );
+                    let mut acc = spec.to_account_config(Some(&rel));
+                    acc.base_dir = Some(base_dir.clone());
+                    cfg.accounts.push(acc);
+                }
+            }
+        }
+    }
+
+    Ok(cfg)
 }
 
 /// Atomically persists the config file (write temp file + rename).

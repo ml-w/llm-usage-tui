@@ -20,6 +20,9 @@ use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 use crate::config::{load_config, save_config, AccountConfig, UpsertAccountRequest};
+use crate::custom_config::{
+    default_credential_key_for_id, persist_custom_endpoint_bundle, CustomEndpointSpec,
+};
 use crate::models::{ProviderKind, QueryStatus, UsageSnapshot};
 use crate::providers::{fetch_account_usage, now_rfc3339};
 
@@ -37,7 +40,10 @@ const ALL_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::Siliconflow,
     ProviderKind::GithubCopilot,
     ProviderKind::Poe,
+    ProviderKind::Custom,
 ];
+
+const HTTP_METHODS: &[&str] = &["GET", "POST"];
 
 #[derive(Clone)]
 pub enum TuiSource {
@@ -111,6 +117,7 @@ impl AddAccountForm {
             ProviderKind::Siliconflow => ("api_key", "env:SILICONFLOW_API_KEY"),
             ProviderKind::GithubCopilot => ("mode", "omp"),
             ProviderKind::Poe => ("api_key", "env:POE_API_KEY"),
+            ProviderKind::Custom => ("config_file", "endpoints/custom.conf"),
         };
         self.auth_key = key.to_string();
         self.auth_value = val.to_string();
@@ -154,9 +161,164 @@ impl AddAccountForm {
     }
 }
 
+/// Interactive TUI builder for plain-text Custom Endpoints + `.config` Bearer credentials.
+struct CustomEndpointForm {
+    active_field: usize,
+    id: String,
+    label: String,
+    url: String,
+    method_idx: usize,
+    endpoint_file: String,
+    endpoint_file_touched: bool,
+    credential_file: String,
+    credential_key: String,
+    credential_key_touched: bool,
+    bearer_token: String,
+    remaining_path: String,
+    quota_pct_path: String,
+    currency: String,
+    cache_ttl: String,
+    error: Option<String>,
+}
+
+#[derive(Clone)]
+struct CustomEndpointSubmission {
+    spec: CustomEndpointSpec,
+    endpoint_file: String,
+    bearer_token: Option<String>,
+}
+
+impl CustomEndpointForm {
+    const FIELD_COUNT: usize = 12;
+
+    fn new() -> Self {
+        Self {
+            active_field: 0,
+            id: String::new(),
+            label: String::new(),
+            url: "https://".to_string(),
+            method_idx: 0,
+            endpoint_file: "endpoints/custom.conf".to_string(),
+            endpoint_file_touched: false,
+            credential_file: ".config".to_string(),
+            credential_key: "BEARER_TOKEN".to_string(),
+            credential_key_touched: false,
+            bearer_token: String::new(),
+            remaining_path: String::new(),
+            quota_pct_path: String::new(),
+            currency: "USD".to_string(),
+            cache_ttl: "120".to_string(),
+            error: None,
+        }
+    }
+
+    fn method(&self) -> &'static str {
+        HTTP_METHODS[self.method_idx]
+    }
+
+    fn sync_derived_defaults(&mut self) {
+        let trimmed = self.id.trim();
+        if !self.endpoint_file_touched {
+            if trimmed.is_empty() {
+                self.endpoint_file = "endpoints/custom.conf".to_string();
+            } else {
+                self.endpoint_file = format!("endpoints/{trimmed}.conf");
+            }
+        }
+        if !self.credential_key_touched {
+            self.credential_key = default_credential_key_for_id(trimmed);
+        }
+    }
+
+    fn active_buf_mut(&mut self) -> Option<&mut String> {
+        match self.active_field {
+            0 => Some(&mut self.id),
+            1 => Some(&mut self.label),
+            2 => Some(&mut self.url),
+            4 => {
+                self.endpoint_file_touched = true;
+                Some(&mut self.endpoint_file)
+            }
+            5 => Some(&mut self.credential_file),
+            6 => {
+                self.credential_key_touched = true;
+                Some(&mut self.credential_key)
+            }
+            7 => Some(&mut self.bearer_token),
+            8 => Some(&mut self.remaining_path),
+            9 => Some(&mut self.quota_pct_path),
+            10 => Some(&mut self.currency),
+            11 => Some(&mut self.cache_ttl),
+            _ => None,
+        }
+    }
+
+    fn build_submission(&self) -> Result<CustomEndpointSubmission, String> {
+        let id = self.id.trim().to_string();
+        if id.is_empty() {
+            return Err("Endpoint ID is required".to_string());
+        }
+        let ttl: u64 = self
+            .cache_ttl
+            .trim()
+            .parse()
+            .map_err(|_| "Cache TTL must be a positive integer".to_string())?;
+        let endpoint_file = if self.endpoint_file.trim().is_empty() {
+            format!("endpoints/{id}.conf")
+        } else {
+            self.endpoint_file.trim().to_string()
+        };
+        let credential_file = if self.credential_file.trim().is_empty() {
+            ".config".to_string()
+        } else {
+            self.credential_file.trim().to_string()
+        };
+        let credential_key = if self.credential_key.trim().is_empty() {
+            default_credential_key_for_id(&id)
+        } else {
+            self.credential_key.trim().to_string()
+        };
+
+        let spec = CustomEndpointSpec {
+            id: id.clone(),
+            label: if self.label.trim().is_empty() {
+                id
+            } else {
+                self.label.trim().to_string()
+            },
+            url: self.url.trim().to_string(),
+            method: self.method().to_string(),
+            credential_file,
+            credential_key,
+            currency: if self.currency.trim().is_empty() {
+                "USD".to_string()
+            } else {
+                self.currency.trim().to_string()
+            },
+            remaining_path: (!self.remaining_path.trim().is_empty())
+                .then(|| self.remaining_path.trim().to_string()),
+            quota_remaining_percent_path: (!self.quota_pct_path.trim().is_empty())
+                .then(|| self.quota_pct_path.trim().to_string()),
+            cache_ttl_secs: ttl,
+            ..CustomEndpointSpec::default()
+        };
+        spec.validate()?;
+
+        let bearer_token =
+            (!self.bearer_token.trim().is_empty()).then(|| self.bearer_token.trim().to_string());
+
+        Ok(CustomEndpointSubmission {
+            spec,
+            endpoint_file,
+            bearer_token,
+        })
+    }
+}
+
 enum Modal {
     None,
     AddAccount(AddAccountForm),
+    BuildCustom(CustomEndpointForm),
     ConfirmDelete { account_id: String },
 }
 
@@ -273,6 +435,20 @@ impl App {
         });
     }
 
+    fn submit_custom_endpoint(&mut self, sub: CustomEndpointSubmission) {
+        let source = self.source.clone();
+        let http = self.http.clone();
+        let tx = self.tx.clone();
+        self.status_notice = format!(
+            "Constructing custom endpoint `{}` ({})...",
+            sub.spec.id, sub.endpoint_file
+        );
+        tokio::spawn(async move {
+            let res = create_custom_endpoint_via_source(&source, &http, sub).await;
+            let _ = tx.send(BgMessage::AccountMutated(res));
+        });
+    }
+
     fn submit_delete_account(&mut self, id: String) {
         let source = self.source.clone();
         let http = self.http.clone();
@@ -370,6 +546,7 @@ fn handle_key(app: &mut App, code: KeyCode) -> bool {
             KeyCode::Char('R') => app.trigger_refresh(true),
             KeyCode::Char('f') => app.cycle_filter(),
             KeyCode::Char('a') => app.modal = Modal::AddAccount(AddAccountForm::new()),
+            KeyCode::Char('c') => app.modal = Modal::BuildCustom(CustomEndpointForm::new()),
             KeyCode::Char('d') => {
                 if let Some(sel) = app.selected_snapshot() {
                     app.modal = Modal::ConfirmDelete {
@@ -433,6 +610,48 @@ fn handle_key(app: &mut App, code: KeyCode) -> bool {
             },
             _ => {}
         },
+        Modal::BuildCustom(form) => match code {
+            KeyCode::Esc => app.modal = Modal::None,
+            KeyCode::Tab | KeyCode::Down => {
+                form.active_field = (form.active_field + 1) % CustomEndpointForm::FIELD_COUNT;
+            }
+            KeyCode::BackTab | KeyCode::Up => {
+                form.active_field = if form.active_field == 0 {
+                    CustomEndpointForm::FIELD_COUNT - 1
+                } else {
+                    form.active_field - 1
+                };
+            }
+            KeyCode::Left | KeyCode::Right if form.active_field == 3 => {
+                form.method_idx = (form.method_idx + 1) % HTTP_METHODS.len();
+            }
+            KeyCode::Backspace => {
+                let was_id = form.active_field == 0;
+                if let Some(buf) = form.active_buf_mut() {
+                    buf.pop();
+                }
+                if was_id {
+                    form.sync_derived_defaults();
+                }
+            }
+            KeyCode::Char(c) => {
+                let was_id = form.active_field == 0;
+                if let Some(buf) = form.active_buf_mut() {
+                    buf.push(c);
+                }
+                if was_id {
+                    form.sync_derived_defaults();
+                }
+            }
+            KeyCode::Enter => match form.build_submission() {
+                Ok(sub) => {
+                    app.modal = Modal::None;
+                    app.submit_custom_endpoint(sub);
+                }
+                Err(e) => form.error = Some(e),
+            },
+            _ => {}
+        },
     }
     false
 }
@@ -461,6 +680,7 @@ fn draw_ui(f: &mut Frame, app: &mut App) {
     match &app.modal {
         Modal::None => {}
         Modal::AddAccount(form) => draw_add_modal(f, form),
+        Modal::BuildCustom(form) => draw_custom_modal(f, form),
         Modal::ConfirmDelete { account_id } => draw_delete_modal(f, account_id),
     }
 }
@@ -713,7 +933,9 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App) {
             "No accounts configured yet.",
             Style::default().fg(Color::Yellow),
         )));
-        lines.push(Line::raw("Press [a] to add your first provider account."));
+        lines.push(Line::raw(
+            "Press [a] to add a built-in provider or [c] to construct a custom endpoint.",
+        ));
     }
 
     let panel = Paragraph::new(lines)
@@ -732,9 +954,11 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
         Span::styled(" [j/k]", Style::default().fg(Color::Cyan)),
         Span::raw(" Nav  "),
         Span::styled("[r/R]", Style::default().fg(Color::Cyan)),
-        Span::raw(" Refresh/Force  "),
+        Span::raw(" Refresh  "),
         Span::styled("[a]", Style::default().fg(Color::Green)),
-        Span::raw(" Add Account  "),
+        Span::raw(" Add  "),
+        Span::styled("[c]", Style::default().fg(Color::Magenta)),
+        Span::raw(" Custom Endpoint  "),
         Span::styled("[d]", Style::default().fg(Color::Red)),
         Span::raw(" Delete  "),
         Span::styled("[f]", Style::default().fg(Color::Yellow)),
@@ -779,14 +1003,18 @@ fn draw_add_modal(f: &mut Frame, form: &AddAccountForm) {
     let mut lines = vec![
         Line::raw(""),
         field_row(0, "Account ID", form.id.clone()),
-        field_row(1, "Provider", format!("◀ {} ▶", form.provider().as_str())),
+        field_row(
+            1,
+            "Provider",
+            format!("◀ {} ▶", form.provider().as_str()),
+        ),
         field_row(2, "Label", form.label.clone()),
         field_row(3, "Auth Key", form.auth_key.clone()),
         field_row(4, "Auth Value", form.auth_value.clone()),
         field_row(5, "Cache TTL (s)", form.cache_ttl.clone()),
         Line::raw(""),
         Line::from(Span::styled(
-            "  Tip: Use `env:VAR_NAME` in Auth Value to avoid storing raw secrets.",
+            "  Tip: Use `env:VAR` or `.config:KEY` in Auth Value (or press [c] on main view for Custom Wizard).",
             Style::default().fg(Color::DarkGray),
         )),
         Line::from(Span::styled(
@@ -809,6 +1037,94 @@ fn draw_add_modal(f: &mut Frame, form: &AddAccountForm) {
                 .title(" Add / Update Account ")
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Green)),
+        )
+        .wrap(Wrap { trim: false });
+    f.render_widget(modal, popup);
+}
+
+fn draw_custom_modal(f: &mut Frame, form: &CustomEndpointForm) {
+    let popup = centered_rect(74, 82, f.area());
+    f.render_widget(Clear, popup);
+
+    let field_row = |idx: usize, title: &str, value: String| {
+        let active = form.active_field == idx;
+        let prefix = if active { "▸ " } else { "  " };
+        let style = if active {
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::White)
+        };
+        Line::from(vec![
+            Span::styled(format!("{prefix}{title:<16}: "), style),
+            Span::styled(
+                value,
+                if active {
+                    Style::default().fg(Color::Cyan)
+                } else {
+                    Style::default().fg(Color::Gray)
+                },
+            ),
+        ])
+    };
+
+    let masked_token = if form.bearer_token.is_empty() {
+        "(leave blank to read existing key in .config)".to_string()
+    } else {
+        "•".repeat(form.bearer_token.chars().count().min(36))
+    };
+
+    let bal_hint = if form.remaining_path.is_empty() && form.active_field != 8 {
+        "(auto-detect)".to_string()
+    } else {
+        form.remaining_path.clone()
+    };
+    let quota_hint = if form.quota_pct_path.is_empty() && form.active_field != 9 {
+        "(auto-detect)".to_string()
+    } else {
+        form.quota_pct_path.clone()
+    };
+
+    let mut lines = vec![
+        Line::raw(""),
+        field_row(0, "Endpoint ID", form.id.clone()),
+        field_row(1, "Label", form.label.clone()),
+        field_row(2, "Endpoint URL", form.url.clone()),
+        field_row(3, "HTTP Method", format!("◀ {} ▶", form.method())),
+        field_row(4, "Plain Config", form.endpoint_file.clone()),
+        field_row(5, ".config File", form.credential_file.clone()),
+        field_row(6, ".config Key", form.credential_key.clone()),
+        field_row(7, "Bearer Token", masked_token),
+        field_row(8, "Balance Path", bal_hint),
+        field_row(9, "Quota % Path", quota_hint),
+        field_row(10, "Currency", form.currency.clone()),
+        field_row(11, "Cache TTL (s)", form.cache_ttl.clone()),
+        Line::raw(""),
+        Line::from(Span::styled(
+            "  Writes plain-text `key = value` endpoint config & sends `Authorization: Bearer` from `.config`.",
+            Style::default().fg(Color::DarkGray),
+        )),
+        Line::from(Span::styled(
+            "  [Tab/↑↓] Field   [←/→] GET/POST   [Enter] Construct & Save   [Esc] Cancel",
+            Style::default().fg(Color::Magenta),
+        )),
+    ];
+
+    if let Some(err) = &form.error {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            format!("  Error: {err}"),
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    let modal = Paragraph::new(lines)
+        .block(
+            Block::default()
+                .title(" Construct Custom Endpoint (Plain-Text + .config Bearer) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Magenta)),
         )
         .wrap(Wrap { trim: false });
     f.render_widget(modal, popup);
@@ -1031,6 +1347,62 @@ async fn upsert_account_via_source(
                 return Err(format!("HTTP {status}: {txt}"));
             }
             Ok(format!("Saved account `{id}` on remote server"))
+        }
+    }
+}
+
+async fn create_custom_endpoint_via_source(
+    source: &TuiSource,
+    http: &Client,
+    sub: CustomEndpointSubmission,
+) -> Result<String, String> {
+    match source {
+        TuiSource::Local { config_path } => {
+            let (ep_path, _) = persist_custom_endpoint_bundle(
+                config_path,
+                &sub.spec,
+                &sub.endpoint_file,
+                sub.bearer_token.as_deref(),
+            )?;
+            Ok(format!(
+                "Saved custom endpoint `{}` -> {}",
+                sub.spec.id,
+                ep_path.display()
+            ))
+        }
+        TuiSource::Remote { base_url, api_key } => {
+            let payload = json!({
+                "id": sub.spec.id,
+                "label": sub.spec.label,
+                "url": sub.spec.url,
+                "method": sub.spec.method,
+                "endpoint_file": sub.endpoint_file,
+                "credential_file": sub.spec.credential_file,
+                "credential_key": sub.spec.credential_key,
+                "bearer_token": sub.bearer_token,
+                "currency": sub.spec.currency,
+                "remaining_path": sub.spec.remaining_path,
+                "quota_remaining_percent_path": sub.spec.quota_remaining_percent_path,
+                "cache_ttl_secs": sub.spec.cache_ttl_secs,
+            });
+            let url = format!("{}/api/custom-endpoints", base_url.trim_end_matches('/'));
+            let mut builder = http.post(&url).json(&payload);
+            if let Some(key) = api_key {
+                builder = builder.bearer_auth(key);
+            }
+            let resp = builder
+                .send()
+                .await
+                .map_err(|e| format!("POST {url} failed: {e}"))?;
+            if !resp.status().is_success() {
+                let status = resp.status().as_u16();
+                let txt = resp.text().await.unwrap_or_default();
+                return Err(format!("HTTP {status}: {txt}"));
+            }
+            Ok(format!(
+                "Saved custom endpoint `{}` on remote server",
+                sub.spec.id
+            ))
         }
     }
 }

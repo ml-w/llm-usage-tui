@@ -1,5 +1,10 @@
 /target/
 /bin/
+Cargo.lock
 accounts.toml
 *.toml.tmp
+.config
+!.config.example
+endpoints/*.conf
+!endpoints/*.example.conf
 .DS_Store

@@ -65,7 +65,8 @@ An ultra-lightweight Rust HTTP server and optional `ratatui` Terminal UI (TUI) f
 | `gemini` | CLI Quota / GCP Metrics | `cloudcode-pa` `retrieveUserQuota` or GCP `monitoring.googleapis.com` | `token` or `credentials_path` (+ `project_id` for GCP) |
 | `codex` | Subscription Quota | `GET chatgpt.com/backend-api/wham/usage` | `token` or `auth_path` (`~/.codex/auth.json`) |
 | `claude_oauth` | Subscription Quota | `GET api.anthropic.com/api/oauth/usage` | `token` or `credentials_path` (`~/.claude/.credentials.json`) |
-| `github_copilot` | Subscription Quota | `GET api.github.com/copilot_internal/user` | `token` (+ optional `api_base`) |
+| `github_copilot` | Subscription Quota | `omp usage --provider github-copilot --json` or `GET /copilot_internal/user` (+ PAT billing fallback) | `mode = "omp"` (default) or `token` / `COPILOT_GITHUB_TOKEN` |
+| `poe` | Points & History | `GET api.poe.com/usage/{current_balance,points_history}` (or `omp` mode) | `api_key` (`env:POE_API_KEY` or `.config:POE_API_KEY`) |
 | `openai` | Org Admin Spend & Tokens | `GET api.openai.com/v1/organization/{costs,usage/completions}` | `api_key` (OpenAI Admin key) |
 | `anthropic` | Org Admin Spend & Tokens | `GET api.anthropic.com/v1/organizations/{usage_report/messages,cost_report}` | `api_key` (Anthropic Admin key) |
 | `openrouter` | Prepaid Credits | `GET openrouter.ai/api/v1/credits` | `api_key` |
@@ -73,6 +74,7 @@ An ultra-lightweight Rust HTTP server and optional `ratatui` Terminal UI (TUI) f
 | `xai` | Prepaid Team Balance | `GET management-api.x.ai/v1/billing/teams/{team_id}/prepaid/balance` | `management_key` + `team_id` |
 | `moonshot` | Balance / Coding Quota | `GET api.moonshot.{ai,cn}/v1/users/me/balance` or `api.kimi.com/coding/v1/usages` | `api_key` (+ optional `base_url`, `mode`) |
 | `siliconflow` | Prepaid Balance | `GET api.siliconflow.cn/v1/user/info` | `api_key` |
+| `custom` | User-Defined Endpoint | Plain-text `endpoints/<id>.conf` (`GET` / `POST`) | Bearer token in `.config` (`credential_file` + `credential_key`) |
 
 ## Project Layout
 
@@ -169,9 +171,25 @@ Launch the `ratatui` dashboard either directly against your local `accounts.toml
 | `r` | Refresh accounts (respects server TTL cache in `--server` mode) |
 | `R` | Force live upstream refresh (`?refresh=true`) |
 | `a` | Open **Add / Update Account** modal (`←`/`→` switches provider & pre-fills auth defaults) |
+| `c` | Open interactive **Construct Custom Endpoint** wizard (writes plain-text `endpoints/<id>.conf` + `.config` Bearer entry) |
 | `d` | Delete selected account (with confirmation dialog) |
 | `f` | Cycle provider filter (`ALL` -> `antigravity` -> `gemini` -> ...) |
 | `q` or `Esc` | Quit TUI (or close active modal) |
+
+## Custom Endpoints (Plain-Text Config + `.config` Bearer)
+
+Construct a customized usage/quota endpoint interactively—backed by a plain-text `key = value` config file (`endpoints/<id>.conf`) and an `Authorization: Bearer <token>` credential stored in `.config`:
+
+```bash
+# Option A: Interactive CLI wizard (works in both TUI and headless builds)
+./scripts/run.sh custom-endpoint
+
+# Option B: Interactive TUI modal — press `c` inside the dashboard
+./scripts/run.sh tui
+```
+
+1. **Plain-text endpoint file (`endpoints/<id>.conf`)**: Defines `url`, `method` (`GET`/`POST`), `credential_file = .config`, `credential_key`, `currency`, optional `header.<Name>` headers, and optional JSON response dot-paths (`remaining_path`, `used_path`, `total_path`, `quota_remaining_percent_path`, `input_tokens_path`, `output_tokens_path`). Omitted paths fall back to automatic JSON field detection.
+2. **Bearer credential file (`.config`)**: Gitignored plain-text `KEY=token` file (created with `0600` permissions) supplying the `Authorization: Bearer <token>` header. Any provider auth field also accepts `.config:KEY_NAME`.
 
 ## HTTP Server & REST API
 
@@ -196,6 +214,7 @@ Launch the `ratatui` dashboard either directly against your local `accounts.toml
 | `GET /api/providers` | Lists all 12 supported providers, upstream methods, and required auth keys |
 | `GET /api/accounts` | Lists configured account metadata (never exposes secret values) |
 | `POST /api/accounts` | Creates or updates an account at runtime and persists atomically to `accounts.toml` |
+| `POST /api/custom-endpoints` | Constructs a plain-text `endpoints/<id>.conf` endpoint + `.config` Bearer entry at runtime |
 | `DELETE /api/accounts/{id}` | Deletes an account by `id` and invalidates its cache entry |
 | `GET /api/usage` | Queries all enabled accounts concurrently (`?provider=`, `?refresh=true`, `?include_disabled=true`) |
 | `GET /api/usage/{id}` | Queries a single account by `id` (`?refresh=true`) |

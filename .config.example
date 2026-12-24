@@ -1,0 +1,7 @@
+# Plain-text Bearer credentials file (copy to `.config`, which is gitignored)
+# Each custom endpoint specifies which key to send as `Authorization: Bearer <token>`.
+
+CUSTOM_GATEWAY_BEARER_TOKEN=sk-replace-with-your-gateway-bearer-token
+LAB_LITELLM_BEARER_TOKEN=env:LITELLM_API_KEY
+POE_API_KEY=replace-with-your-poe-api-key
+GITHUB_COPILOT_TOKEN=replace-with-optional-github-token

@@ -307,6 +307,7 @@ mod tests {
             enabled: true,
             cache_ttl_secs: 120,
             auth,
+            base_dir: None,
         };
 
         let client = Client::new();

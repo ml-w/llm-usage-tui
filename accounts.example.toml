@@ -144,7 +144,21 @@ cache_ttl_secs = 300
 token = "env:GITHUB_COPILOT_TOKEN"
 # api_base = "https://api.github.com" # override for GitHub Enterprise
 
-# ── Poe API Points Balance & 30-Day Query History ────────────────────────────
+# ── 13. Custom Plain-Text Endpoint + `.config` Bearer Auth ──────────────────
+# Construct interactively with `./scripts/run.sh custom-endpoint` or `[c]` in TUI.
+[[accounts]]
+id = "custom-gateway"
+provider = "custom"
+label = "Custom LLM Gateway"
+enabled = false
+cache_ttl_secs = 120
+
+[accounts.auth]
+config_file = "endpoints/custom.example.conf"
+credential_file = ".config"
+credential_key = "CUSTOM_GATEWAY_BEARER_TOKEN"
+
+# ── 14. Poe API Points Balance & 30-Day Query History ────────────────────────
 [[accounts]]
 id = "poe-main"
 provider = "poe"
@@ -153,5 +167,5 @@ enabled = false
 cache_ttl_secs = 120
 
 [accounts.auth]
-api_key = "env:POE_API_KEY"
-# point_limit = 1000000   # Optional: set your plan cap to render a % quota bar
+api_key = "env:POE_API_KEY"   # or ".config:POE_API_KEY"
+# point_limit = 1000000       # Optional: set plan cap to render % quota bar

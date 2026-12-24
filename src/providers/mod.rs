@@ -2,21 +2,20 @@ pub mod anthropic;
 pub mod antigravity;
 pub mod balances;
 pub mod copilot;
+pub mod custom;
 pub mod gemini;
 pub mod openai;
 pub mod poe;
 
-use crate::config::AccountConfig;
-use crate::models::{ProviderKind, UsageSnapshot};
-use reqwest::Client;
-use serde_json::Value;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use reqwest::Client;
+use serde_json::Value;
+
+use crate::config::AccountConfig;
+use crate::models::{ProviderKind, UsageSnapshot};
+
 /// Dispatches a usage query to the correct provider adapter.
-/// To add a new provider:
-/// 1. Add a variant to `ProviderKind` in `src/models.rs`.
-/// 2. Implement an async `fetch(client, account, now)` function in `src/providers/`.
-/// 3. Wire it into this `match` arm.
 pub async fn fetch_account_usage(client: &Client, account: &AccountConfig) -> UsageSnapshot {
     let now = now_rfc3339();
     match account.provider {
@@ -33,6 +32,7 @@ pub async fn fetch_account_usage(client: &Client, account: &AccountConfig) -> Us
         ProviderKind::Siliconflow => balances::fetch_siliconflow(client, account, now).await,
         ProviderKind::GithubCopilot => copilot::fetch(client, account, now).await,
         ProviderKind::Poe => poe::fetch(client, account, now).await,
+        ProviderKind::Custom => custom::fetch(client, account, now).await,
     }
 }
 
@@ -145,7 +145,7 @@ mod tests {
     }
 
     #[test]
-    fn provider_catalog_covers_all_13_variants() {
-        assert_eq!(ProviderKind::all_info().len(), 13);
+    fn provider_catalog_covers_all_14_variants() {
+        assert_eq!(ProviderKind::all_info().len(), 14);
     }
 }

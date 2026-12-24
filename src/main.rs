@@ -1,10 +1,12 @@
 mod cache;
 mod config;
+mod custom_config;
 mod models;
 mod providers;
 #[cfg(feature = "tui")]
 mod tui;
 
+use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,7 +14,7 @@ use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::{delete, get};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use reqwest::Client;
 use serde::Deserialize;
@@ -22,6 +24,10 @@ use tokio::task::JoinSet;
 
 use crate::cache::UsageCache;
 use crate::config::{load_config, save_config, AccountConfig, ConfigFile, UpsertAccountRequest};
+use crate::custom_config::{
+    default_credential_key_for_id, persist_custom_endpoint_bundle, run_interactive_cli_builder,
+    CustomEndpointSpec,
+};
 use crate::models::{
     AccountSummary, AggregatedUsageResponse, ProviderInfo, ProviderKind, QueryStatus, UsageSnapshot,
 };
@@ -76,6 +82,56 @@ struct SingleUsageParams {
     refresh: bool,
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateCustomEndpointRequest {
+    id: String,
+    #[serde(default)]
+    label: String,
+    url: String,
+    #[serde(default)]
+    method: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    endpoint_file: Option<String>,
+    #[serde(default)]
+    credential_file: Option<String>,
+    #[serde(default)]
+    credential_key: Option<String>,
+    #[serde(default)]
+    bearer_token: Option<String>,
+    #[serde(default)]
+    currency: Option<String>,
+    #[serde(default)]
+    period: Option<String>,
+    #[serde(default)]
+    plan_path: Option<String>,
+    #[serde(default)]
+    remaining_path: Option<String>,
+    #[serde(default)]
+    used_path: Option<String>,
+    #[serde(default)]
+    total_path: Option<String>,
+    #[serde(default)]
+    quota_name: Option<String>,
+    #[serde(default)]
+    quota_remaining_percent_path: Option<String>,
+    #[serde(default)]
+    quota_used_percent_path: Option<String>,
+    #[serde(default)]
+    quota_resets_at_path: Option<String>,
+    #[serde(default)]
+    input_tokens_path: Option<String>,
+    #[serde(default)]
+    output_tokens_path: Option<String>,
+    #[serde(default)]
+    requests_path: Option<String>,
+    #[serde(default)]
+    cache_ttl_secs: Option<u64>,
+}
+
 fn print_help() {
     println!(
         "llm-usage-server v{}\n\
@@ -83,6 +139,7 @@ fn print_help() {
          USAGE:\n\
          \x20 llm-usage-server                        Start HTTP API server\n\
          \x20 llm-usage-server tui [--server <URL>]   Launch interactive terminal UI\n\
+         \x20 llm-usage-server custom-endpoint        Interactive plain-text custom endpoint wizard\n\
          \x20 llm-usage-server --version | -V         Print version\n\
          \x20 llm-usage-server --help | -h            Print this help\n\n\
          ENVIRONMENT:\n\
@@ -113,6 +170,20 @@ async fn main() {
     let config_path = PathBuf::from(
         std::env::var("USAGE_CONFIG_PATH").unwrap_or_else(|_| "accounts.toml".to_string()),
     );
+
+    if args.first().map(String::as_str).is_some_and(|a| {
+        matches!(
+            a,
+            "custom-endpoint" | "--custom-endpoint" | "add-custom" | "init-endpoint"
+        )
+    }) {
+        if let Err(e) = run_interactive_cli_builder(&config_path) {
+            eprintln!("Custom endpoint setup error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let server_api_key = std::env::var("SERVER_API_KEY")
         .ok()
         .filter(|s| !s.trim().is_empty());
@@ -181,6 +252,7 @@ async fn main() {
         .route("/api/providers", get(list_providers))
         .route("/api/accounts", get(list_accounts).post(upsert_account))
         .route("/api/accounts/{id}", delete(delete_account))
+        .route("/api/custom-endpoints", post(create_custom_endpoint))
         .route("/api/usage", get(query_all_usage))
         .route("/api/usage/{id}", get(query_single_usage))
         .with_state(state);
@@ -235,9 +307,15 @@ async fn upsert_account(
     Json(req): Json<UpsertAccountRequest>,
 ) -> Result<(StatusCode, Json<AccountSummary>), ApiError> {
     authorize(&state, &headers)?;
-    let account = req
+    let mut account = req
         .into_account_config()
         .map_err(|e| err_response(StatusCode::BAD_REQUEST, e))?;
+    account.base_dir = state
+        .config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(std::path::Path::to_path_buf);
+
     let summary = account.summary();
     let id = account.id.clone();
 
@@ -260,6 +338,80 @@ async fn upsert_account(
         StatusCode::OK
     };
     Ok((status, Json(summary)))
+}
+
+async fn create_custom_endpoint(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(req): Json<CreateCustomEndpointRequest>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    authorize(&state, &headers)?;
+    let id = req.id.trim().to_string();
+    let endpoint_file = req
+        .endpoint_file
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("endpoints/{id}.conf"));
+    let credential_file = req
+        .credential_file
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| ".config".to_string());
+    let credential_key = req
+        .credential_key
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_credential_key_for_id(&id));
+
+    let spec = CustomEndpointSpec {
+        id: id.clone(),
+        label: req.label,
+        url: req.url,
+        method: req.method.unwrap_or_else(|| "GET".to_string()),
+        body: req.body,
+        headers: req.headers,
+        credential_file: credential_file.clone(),
+        credential_key: credential_key.clone(),
+        currency: req.currency.unwrap_or_else(|| "USD".to_string()),
+        period: req.period,
+        plan_path: req.plan_path,
+        remaining_path: req.remaining_path,
+        used_path: req.used_path,
+        total_path: req.total_path,
+        quota_name: req.quota_name,
+        quota_remaining_percent_path: req.quota_remaining_percent_path,
+        quota_used_percent_path: req.quota_used_percent_path,
+        quota_resets_at_path: req.quota_resets_at_path,
+        input_tokens_path: req.input_tokens_path,
+        output_tokens_path: req.output_tokens_path,
+        requests_path: req.requests_path,
+        cache_ttl_secs: req.cache_ttl_secs.unwrap_or(120),
+        ..CustomEndpointSpec::default()
+    };
+
+    spec.validate()
+        .map_err(|e| err_response(StatusCode::BAD_REQUEST, e))?;
+
+    persist_custom_endpoint_bundle(
+        &state.config_path,
+        &spec,
+        &endpoint_file,
+        req.bearer_token.as_deref(),
+    )
+    .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let refreshed_cfg = load_config(&state.config_path)
+        .map_err(|e| err_response(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    *state.config.write().await = refreshed_cfg;
+    state.cache.invalidate(&id).await;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id,
+            "provider": ProviderKind::Custom,
+            "endpoint_file": endpoint_file,
+            "credential_file": credential_file,
+            "credential_key": credential_key,
+        })),
+    ))
 }
 
 async fn delete_account(

@@ -18,6 +18,8 @@ pub enum ProviderKind {
     #[serde(alias = "copilot", alias = "github-copilot")]
     GithubCopilot,
     Poe,
+    #[serde(alias = "custom_endpoint")]
+    Custom,
 }
 
 impl std::fmt::Display for ProviderKind {
@@ -42,6 +44,7 @@ impl ProviderKind {
             Self::Siliconflow => "siliconflow",
             Self::GithubCopilot => "github_copilot",
             Self::Poe => "poe",
+            Self::Custom => "custom",
         }
     }
 
@@ -111,6 +114,11 @@ impl ProviderKind {
                 provider: Self::Poe,
                 method: "GET https://api.poe.com/usage/{current_balance,points_history} (or `omp usage --provider poe --json`)",
                 required_auth: "api_key (env:POE_API_KEY or .config:POE_API_KEY; optional point_limit)",
+            },
+            ProviderInfo {
+                provider: Self::Custom,
+                method: "User-defined GET/POST endpoint from plain-text config (`endpoints/*.conf`) with Bearer auth",
+                required_auth: "config_file (plain-text) + Bearer credential in `.config` (`credential_file` / `credential_key`)",
             },
         ]
     }

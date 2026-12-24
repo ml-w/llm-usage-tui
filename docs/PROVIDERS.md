@@ -122,3 +122,49 @@ Supports both pay-as-you-go wallet balance and Kimi Coding membership quota:
 ### SiliconFlow (`siliconflow`)
 Calls `GET https://api.siliconflow.cn/v1/user/info`, reporting `totalBalance` (CNY) along with `chargeBalance` and promotional `balance` in `details`.
 - `api_key` *(required)*: SiliconFlow API key.
+
+## 13. Custom Endpoint (`provider = "custom"`)
+
+Monitor any self-hosted or third-party LLM gateway (LiteLLM, One-API / New-API, vLLM proxy, lab billing server, or OpenAI-compatible router) using a plain-text endpoint config file and a Bearer credential specified through `.config`.
+
+### Interactive Construction
+
+- **CLI Wizard**: `./scripts/run.sh custom-endpoint` (prompts for URL, method, `.config` Bearer key/token, plain-text file path, and optional JSON dot-paths).
+- **TUI Builder**: Launch `./scripts/run.sh tui` and press **`c`** to open the interactive **Construct Custom Endpoint** modal.
+- **REST API**: `POST /api/custom-endpoints` with JSON (`id`, `label`, `url`, `method`, `endpoint_file`, `credential_file`, `credential_key`, `bearer_token`, and optional `*_path` fields).
+
+### Plain-Text Endpoint Config (`endpoints/<id>.conf`)
+
+```ini
+id = lab-gateway
+label = Lab LiteLLM Gateway
+url = https://gateway.example.com/v1/usage
+method = GET
+credential_file = .config
+credential_key = LAB_GATEWAY_BEARER_TOKEN
+currency = USD
+remaining_path = info.remaining_budget
+used_path = info.spend
+total_path = info.max_budget
+quota_remaining_percent_path = quota.remaining_percent
+cache_ttl_secs = 120
+```
+
+*(Any valid `endpoints/*.conf` file—excluding `*.example.conf`—is also auto-discovered at startup even if not yet listed in `accounts.toml`.)*
+
+### Bearer Credential in `.config`
+
+Store your Bearer credentials in `.config` (gitignored, written with `0600` permissions on Unix):
+
+```ini
+LAB_GATEWAY_BEARER_TOKEN=sk-your-bearer-token
+```
+
+Every request sends `Authorization: Bearer <token>`. You can also reference `.config:KEY_NAME` in any provider's `[accounts.auth]` block.
+
+## 14. Poe (`provider = "poe"`) & `omp`-Backed GitHub Copilot (`provider = "github_copilot"`)
+
+- **Poe (`poe`)**: Queries `GET https://api.poe.com/usage/current_balance` (`current_point_balance` in `POINTS`) and `GET https://api.poe.com/usage/points_history?limit=50` concurrently with `Authorization: Bearer <POE_API_KEY>` (via `env:POE_API_KEY`, `.config:POE_API_KEY`, or `mode = "omp"` with an `omp` extension). Set optional `point_limit = 1000000` in `[accounts.auth]` to also display a percentage quota bar.
+- **GitHub Copilot (`github_copilot` / `copilot`)**:
+  - **`mode = "omp"` (default in TUI when `token` is omitted)**: Executes `omp usage --provider github-copilot --json` (`/opt/homebrew/bin/omp` or `PATH`) to reuse your authenticated `omp` Copilot login directly (supports optional `account_filter` for multi-account `omp` pools).
+  - **Direct Token / PAT mode (`token` or `COPILOT_GITHUB_TOKEN` or `~/.config/github-copilot/*.json`)**: Follows `omp`'s dual-endpoint protocol—queries `GET /copilot_internal/user` (handling both `token_based_billing` **AI Credits** and **Premium Requests**), falling back to `GET /users/{username}/settings/billing/premium_request/usage` for fine-grained GitHub PATs.
