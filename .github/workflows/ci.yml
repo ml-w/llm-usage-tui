@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint:
+    name: Clippy (TUI & Headless)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Check formatting (advisory)
+        continue-on-error: true
+        run: cargo fmt --all -- --check
+      - name: Clippy (default features / TUI)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Clippy (headless / no-default-features)
+        run: cargo clippy --no-default-features --all-targets -- -D warnings
+
+  test-matrix:
+    name: Test & Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Unit tests (default features)
+        run: cargo test
+      - name: Unit tests (headless)
+        run: cargo test --no-default-features
+      - name: Build release binary
+        run: cargo build --release
+      - name: CLI smoke check (--version & --help)
+        shell: bash
+        run: |
+          ./target/release/llm-usage-server --version
+          ./target/release/llm-usage-server --help

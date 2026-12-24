@@ -1,0 +1,145 @@
+# Example configuration for llm-usage-server.
+# Copy to `accounts.toml` (or set USAGE_CONFIG_PATH=/path/to/accounts.toml).
+#
+# Secrets can be inline strings or `env:VAR_NAME` references so you never have to
+# store plaintext tokens on Synology Drive. You can also add or remove accounts at
+# runtime via the TUI (`[a]` / `[d]`) or REST API (`POST /api/accounts`, `DELETE /api/accounts/{id}`).
+
+# 1. Google Antigravity (via official `agy usage --json` CLI)
+[[accounts]]
+id = "agy-personal"
+provider = "antigravity"
+label = "Antigravity Personal"
+cache_ttl_secs = 60
+[accounts.auth]
+mode = "cli"
+# Optional: path to `agy` binary (defaults to "agy" on PATH)
+binary = "agy"
+# Optional: override HOME / XDG_CONFIG_HOME to isolate multiple Antigravity accounts
+# home_dir = "~/.agy-profiles/personal"
+
+# 2. Gemini CLI / Code Assist OAuth quota (`cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota`)
+[[accounts]]
+id = "gemini-cli"
+provider = "gemini"
+label = "Gemini CLI"
+cache_ttl_secs = 120
+[accounts.auth]
+mode = "code_assist"
+# Either supply an OAuth access token via env, or point to ~/.gemini/oauth_creds.json:
+token = "env:GEMINI_OAUTH_TOKEN"
+# credentials_path = "~/.gemini/oauth_creds.json"
+# project_id = "my-gcp-project"
+
+# 3. Gemini / Vertex AI via Google Cloud Monitoring API
+# [[accounts]]
+# id = "gemini-gcp"
+# provider = "gemini"
+# label = "Vertex AI Prod"
+# cache_ttl_secs = 300
+# [accounts.auth]
+# mode = "cloud_monitoring"
+# token = "env:GCP_ACCESS_TOKEN"
+# project_id = "my-gcp-project"
+# lookback_hours = 24
+
+# 4. OpenAI Organization Admin Usage & Costs API
+[[accounts]]
+id = "openai-org"
+provider = "openai"
+label = "OpenAI Org"
+cache_ttl_secs = 300
+[accounts.auth]
+api_key = "env:OPENAI_ADMIN_KEY"
+lookback_days = 30
+
+# 5. OpenAI Codex / ChatGPT Subscription (`chatgpt.com/backend-api/wham/usage`)
+[[accounts]]
+id = "codex-personal"
+provider = "codex"
+label = "Codex Plus/Pro"
+cache_ttl_secs = 120
+[accounts.auth]
+token = "env:CODEX_ACCESS_TOKEN"
+# Or read directly from Codex CLI's local auth file:
+# auth_path = "~/.codex/auth.json"
+
+# 6. Anthropic Organization Admin Usage & Cost Reports
+[[accounts]]
+id = "anthropic-org"
+provider = "anthropic"
+label = "Anthropic Org"
+cache_ttl_secs = 300
+[accounts.auth]
+api_key = "env:ANTHROPIC_ADMIN_KEY"
+lookback_days = 30
+
+# 7. Claude Subscription OAuth (`api.anthropic.com/api/oauth/usage`)
+# Keep cache_ttl_secs >= 180 because this endpoint is strictly rate-limited upstream.
+[[accounts]]
+id = "claude-max"
+provider = "claude_oauth"
+label = "Claude Subscription"
+cache_ttl_secs = 300
+[accounts.auth]
+token = "env:CLAUDE_OAUTH_TOKEN"
+# Or read directly from Claude Code's credentials file:
+# credentials_path = "~/.claude/.credentials.json"
+
+# 8. OpenRouter Credits (`openrouter.ai/api/v1/credits`)
+[[accounts]]
+id = "openrouter-main"
+provider = "openrouter"
+label = "OpenRouter"
+cache_ttl_secs = 120
+[accounts.auth]
+api_key = "env:OPENROUTER_API_KEY"
+
+# 9. DeepSeek Balance (`api.deepseek.com/user/balance`)
+[[accounts]]
+id = "deepseek-main"
+provider = "deepseek"
+label = "DeepSeek"
+cache_ttl_secs = 120
+[accounts.auth]
+api_key = "env:DEEPSEEK_API_KEY"
+
+# 10. xAI / Grok Management API Prepaid Balance (`management-api.x.ai`)
+[[accounts]]
+id = "xai-team"
+provider = "xai"
+label = "xAI Grok"
+cache_ttl_secs = 180
+[accounts.auth]
+management_key = "env:XAI_MANAGEMENT_KEY"
+team_id = "env:XAI_TEAM_ID"
+
+# 11. Moonshot / Kimi Balance (`api.moonshot.ai` or `api.moonshot.cn`, plus `kimi_coding`)
+[[accounts]]
+id = "moonshot-main"
+provider = "moonshot"
+label = "Moonshot / Kimi"
+cache_ttl_secs = 120
+[accounts.auth]
+api_key = "env:MOONSHOT_API_KEY"
+# base_url = "https://api.moonshot.ai" # or "https://api.moonshot.cn"
+# mode = "balance" # or "kimi_coding" for https://api.kimi.com/coding/v1/usages
+
+# 12. SiliconFlow Balance (`api.siliconflow.cn/v1/user/info`)
+[[accounts]]
+id = "siliconflow-main"
+provider = "siliconflow"
+label = "SiliconFlow"
+cache_ttl_secs = 120
+[accounts.auth]
+api_key = "env:SILICONFLOW_API_KEY"
+
+# 13. GitHub Copilot (`api.github.com/copilot_internal/user`)
+[[accounts]]
+id = "copilot-main"
+provider = "github_copilot"
+label = "GitHub Copilot"
+cache_ttl_secs = 300
+[accounts.auth]
+token = "env:GITHUB_COPILOT_TOKEN"
+# api_base = "https://api.github.com" # override for GitHub Enterprise
