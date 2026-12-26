@@ -2,7 +2,11 @@
 /bin/
 Cargo.lock
 accounts.toml
+ui_settings.toml
+usage_history.jsonl
+usage_daemon.json
 *.toml.tmp
+*.json.tmp
 .config
 !.config.example
 endpoints/*.conf

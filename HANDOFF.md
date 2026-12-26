@@ -3,47 +3,45 @@
 - **Local Path**: `/Users/lwong/Library/CloudStorage/SynologyDrive-Source/llm_provider_check`
 - **GitHub Remote**: `https://github.com/ml-w/llm-usage-tui.git`
 - **Last Updated**: `2026-12-26`
-- **Branches**:
-  - `main`: 13 built-in providers (including **Poe**, **`omp`-backed GitHub Copilot**, and fixed **Antigravity** `.command.data.groups[].buckets[]` parser), TUI layout polish, auto-rebuild `scripts/run.sh`, and Rust 1.101.0 Clippy/rustfmt-clean CI.
-  - `custom-endpoint` *(active branch)*: Everything on `main` plus the **14th `custom` provider**—interactive CLI & TUI builders, plain-text `endpoints/<id>.conf` definitions, and `.config` Bearer credential resolution.
+- **Active Branch**: `custom-endpoint`
 
 ## 1. What Is Built
 
-An ultra-lightweight single-binary Rust HTTP server and `ratatui` terminal dashboard querying live quotas, rate-limit windows, token usage, and prepaid/point balances across **14 LLM providers** and unlimited accounts per provider.
+An ultra-lightweight single-binary Rust HTTP server, time-series recording daemon, and `ratatui` terminal dashboard querying live quotas, rate-limit windows, token usage, and prepaid/point balances across **14 LLM providers** and unlimited accounts per provider.
 
-### Key Updates Completed
+### Key Features on `custom-endpoint`
 
-1. **CI & Lint Cleanliness (`main` & `custom-endpoint`)**:
-   - Fixed all Rust 1.101.0 `clippy -D warnings` lints (`unnecessary_unwrap` in `anthropic.rs` / `openai.rs`, `dead_code` in headless `--no-default-features` mode, `doc_lazy_continuation`), formatted with `rustfmt`, upgraded GitHub Actions `checkout` / `upload-artifact` to `@v7`, and set `core.filemode = false` in `.git/config` so Synology Drive `0700` sync modes do not dirty the working tree.
-2. **Antigravity CLI Envelope Fix (`src/providers/antigravity.rs`)**:
-   - Unwraps `agy usage --json`'s `.command.data.groups[].buckets[]` envelope into all four labeled quota windows (`Gemini · Weekly`, `Gemini · 5h`, `Claude/GPT · Weekly`, `Claude/GPT · 5h`) with `remaining_fraction` and `reset_time`, plus fallbacks for TSV `response`, `agy -p "/usage" --output-format json`, and `~/.local/bin/agy` discovery.
-   - Main TUI table displays the most constrained (lowest remaining %) window and fixes `Status` column header width; `scripts/run.sh` automatically rebuilds whenever `src/` or `Cargo.toml` is newer than `./bin/llm-usage-server`.
-3. **Poe Provider (`src/providers/poe.rs`, `provider = "poe"`)**:
-   - Queries `GET https://api.poe.com/usage/current_balance` (`POINTS`) and `GET /usage/points_history?limit=50` concurrently with `Authorization: Bearer <POE_API_KEY>` (`env:POE_API_KEY` or `.config:POE_API_KEY`), with optional `point_limit` `%` bar and `mode = "omp"` extension delegation.
-4. **`omp`-Referenced GitHub Copilot (`src/providers/copilot.rs`, `provider = "github_copilot"`)**:
-   - Defaults to `mode = "omp"` (`omp usage --provider github-copilot --json`) to reuse authenticated `omp` Copilot logins with zero token copy-pasting.
-   - Direct token mode follows `omp`'s dual-endpoint protocol: `GET /copilot_internal/user` (`User-Agent: copilot/1.0.82`, supporting `token_based_billing` **AI Credits** and **Premium Requests**) with automatic fallback to `GET /users/{username}/settings/billing/premium_request/usage` for fine-grained GitHub PATs.
-5. **Custom Endpoint Branch (`custom-endpoint`: `src/custom_config.rs`, `src/providers/custom.rs`)**:
-   - **Plain-text endpoint configs (`endpoints/<id>.conf`)**: Line-oriented `key = value` files (auto-discovered at startup) specifying `url`, `method` (`GET`/`POST`), optional `header.<Name>` headers, and JSON dot-paths (with automatic field detection when omitted).
-   - **Bearer credential via `.config`**: Gitignored plain-text `.config` file (`0600` permissions) supplying `Authorization: Bearer <token>`; `.config:KEY_NAME` also works across any provider's `[accounts.auth]`.
-   - **Interactive construction**:
-     - TUI modal: press **`c`** inside `./scripts/run.sh tui`.
-     - CLI wizard: run `./scripts/run.sh custom-endpoint`.
-     - REST API: `POST /api/custom-endpoints`.
+1. **Poe Plan Total Points (`1.25M` Short-Form) & Plan Reset Dates (`src/providers/poe.rs`, `src/models.rs`)**:
+   - Reads plan total points and plan reset timestamps from API JSON fields (`plan_total_points`, `allotted_points`, `allottedPointBalance`, `reset_time`, `messagePointResetTime`), HTTP rate-limit/plan headers, optional `subscription_url`, or `[accounts.auth]` / Preferences overrides (`plan_total_points = "1.25M"`, `plan_tier`, `plan_reset_date`, `reset_day = 1..31`, `reset_cycle = "daily"|"monthly"`).
+   - Formats large balances and caps in compact short form (`1.25M`, `660K`, `Points (1M/1.25M)`).
+2. **Interactive Configuration Framework (`src/ui_config.rs`, `src/dashboard.rs`)**:
+   - Modeled on `omp`'s (`oh-my-pi`) `prefs` and `ThemeService` interactive engine (`ui_settings.toml`).
+   - Open via **`s`** or **`,`** inside the TUI, or launch directly via `./scripts/run.sh config`.
+   - Four tabs (`Theme`, `Display`, `Daemon & Graph`, `Providers`) with `/` live search filter, live-previewed theme picker (`omp-dark`, `omp-light`, `tokyo-night`, `catppuccin`, `nord`, `monochrome` with `Esc` revert), custom `#RRGGBB` accent hex editor, symbol presets (`unicode`, `blocks`, `ascii`), color-blind safe ramp, and Poe `1.25M` / reset-day overrides.
+3. **`omp /usage` Dashboard View (`src/dashboard.rs`, `src/tui.rs`)**:
+   - Adopts `omp`'s `/usage` layout: boxed `Usage` / `Usage · Details` header with `checked Ns ago` freshness, responsive multi-column provider cards, colored status dots (`●`), inline/stacked quota bars with allowance & countdown (`6d 22h`), collapsed `● untouched:` idle line (`0.5%` threshold), width-fitted 52-week `M..S` Activity Calendar with 4-step accent luma heat ramp, and `Tab` / `v` view switching (`Overview` / `Details` / `Classic Split Table`).
+4. **Daemon Time-Paired Usage Graph Widget (`src/history.rs`, `src/dashboard.rs`, `src/main.rs`)**:
+   - Dedicated headless recorder (`./scripts/run.sh daemon [--interval <s>]`, `./scripts/run.sh daemon status`) plus automatic server background recorder writing time-paired observations to `usage_history.jsonl` and live heartbeat to `usage_daemon.json` (served via `GET /api/history`).
+   - When an active daemon or recorded time-paired samples exist, renders a multi-row eighth-block (`▁..█`) time-series bar chart with `┄` threshold marks and `[g]` lookback window cycling (`6h` / `24h` / `7d` / `30d`).
+5. **Custom Endpoint User-Decided Returned JSON (`src/custom_config.rs`, `src/providers/custom.rs`, `src/main.rs`)**:
+   - Plain-text `endpoints/<id>.conf` + `.config` Bearer credential support user-defined JSON output via `response_fields` (`out_key:dot.path, path2`), `json.<out_key> = <dot.path>`, typed `response_template` (`"${dot.path}"` JSON value injection + `{id}`/`{label}` interpolation), `response_root`, or `response_json`.
+   - Exposed in `snapshot.raw`, interactive TUI `[c]` (`Return JSON` field) & CLI wizard (`./scripts/run.sh custom-endpoint`), and dedicated raw JSON route `GET /api/custom/{id}`.
 
 ## 2. Quick Commands
 
 ```bash
 cd "/Users/lwong/Library/CloudStorage/SynologyDrive-Source/llm_provider_check"
 
-# Launch TUI (auto-builds stripped release binary via CARGO_TARGET_DIR=/tmp/...):
+# Launch omp-style Usage Dashboard TUI (auto-rebuilds stripped binary if src/ changed):
 ./scripts/run.sh tui
 
-# Interactive CLI custom endpoint constructor:
-./scripts/run.sh custom-endpoint
+# Open interactive Preferences (Theme, Display, Daemon & Graph, Poe overrides):
+./scripts/run.sh config
 
-# Run full test & lint suite:
-CARGO_TARGET_DIR=/tmp/llm-usage-server-target cargo test
-CARGO_TARGET_DIR=/tmp/llm-usage-server-target cargo clippy --all-targets -- -D warnings
-CARGO_TARGET_DIR=/tmp/llm-usage-server-target cargo clippy --no-default-features --all-targets -- -D warnings
+# Run time-paired usage recording daemon (or check status):
+./scripts/run.sh daemon --interval 300
+./scripts/run.sh daemon status
+
+# Interactive CLI custom endpoint constructor (with custom returned JSON):
+./scripts/run.sh custom-endpoint
 ```

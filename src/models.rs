@@ -48,6 +48,26 @@ impl ProviderKind {
         }
     }
 
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::Gemini => "Gemini",
+            Self::Openai => "OpenAI Admin",
+            Self::Codex => "OpenAI Codex",
+            Self::Anthropic => "Anthropic Admin",
+            Self::ClaudeOauth => "Claude",
+            Self::Openrouter => "OpenRouter",
+            Self::Deepseek => "DeepSeek",
+            Self::Xai => "xAI",
+            Self::Moonshot => "Moonshot / Kimi",
+            Self::Siliconflow => "SiliconFlow",
+            Self::GithubCopilot => "GitHub Copilot",
+            Self::Poe => "Poe",
+            Self::Custom => "Custom Endpoint",
+        }
+    }
+
     pub fn all_info() -> Vec<ProviderInfo> {
         vec![
             ProviderInfo {
@@ -112,16 +132,132 @@ impl ProviderKind {
             },
             ProviderInfo {
                 provider: Self::Poe,
-                method: "GET https://api.poe.com/usage/{current_balance,points_history} (or `omp usage --provider poe --json`)",
-                required_auth: "api_key (env:POE_API_KEY or .config:POE_API_KEY; optional point_limit)",
+                method: "GET https://api.poe.com/usage/{current_balance,points_history} (+ plan total & reset date, short-form 1.25M)",
+                required_auth: "api_key (env:POE_API_KEY or .config:POE_API_KEY; optional plan_total_points / reset_day / plan_reset_date)",
             },
             ProviderInfo {
                 provider: Self::Custom,
-                method: "User-defined GET/POST endpoint from plain-text config (`endpoints/*.conf`) with Bearer auth",
+                method: "User-defined GET/POST endpoint from plain-text config (`endpoints/*.conf`) with Bearer auth & custom JSON projection",
                 required_auth: "config_file (plain-text) + Bearer credential in `.config` (`credential_file` / `credential_key`)",
             },
         ]
     }
+}
+
+/// Formats numbers in compact short form (e.g. `1_250_000` -> `"1.25M"`, `660_000` -> `"660K"`).
+pub fn format_compact_number(value: f64) -> String {
+    if !value.is_finite() {
+        return "0".to_string();
+    }
+    let sign = if value < 0.0 { "-" } else { "" };
+    let abs = value.abs();
+    let (scaled, suffix) = if abs >= 1_000_000_000.0 {
+        (abs / 1_000_000_000.0, "B")
+    } else if abs >= 1_000_000.0 {
+        (abs / 1_000_000.0, "M")
+    } else if abs >= 1_000.0 {
+        (abs / 1_000.0, "K")
+    } else if (abs - abs.round()).abs() < 1e-6 {
+        return format!("{sign}{:.0}", abs.round());
+    } else {
+        return format!("{sign}{abs:.2}");
+    };
+
+    let raw = format!("{scaled:.2}");
+    let trimmed = raw.trim_end_matches('0').trim_end_matches('.');
+    format!("{sign}{trimmed}{suffix}")
+}
+
+/// Parses plain numbers or short-form strings like `"1.25M"`, `"660K"`, `"2.5B"`, `"1,250,000"`.
+pub fn parse_compact_number(raw: &str) -> Option<f64> {
+    let cleaned = raw.trim().replace([',', '_', ' '], "");
+    if cleaned.is_empty() {
+        return None;
+    }
+    let last = cleaned.chars().last()?;
+    let (num_part, mult) = match last {
+        'B' | 'b' => (&cleaned[..cleaned.len() - 1], 1_000_000_000.0),
+        'M' | 'm' => (&cleaned[..cleaned.len() - 1], 1_000_000.0),
+        'K' | 'k' => (&cleaned[..cleaned.len() - 1], 1_000.0),
+        _ => (cleaned.as_str(), 1.0),
+    };
+    let val: f64 = num_part.parse().ok()?;
+    val.is_finite().then_some(val * mult)
+}
+
+/// Converts an ISO-8601 / RFC-3339 date (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ`) to UTC Unix seconds.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn rfc3339_to_unix(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if t.len() < 10 {
+        return None;
+    }
+    let year: i64 = t.get(0..4)?.parse().ok()?;
+    if t.as_bytes().get(4) != Some(&b'-') || t.as_bytes().get(7) != Some(&b'-') {
+        return None;
+    }
+    let month: u32 = t.get(5..7)?.parse().ok()?;
+    let day: u32 = t.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let (hour, min, sec) = if t.len() >= 19 && matches!(t.as_bytes().get(10), Some(b'T' | b' ')) {
+        let h: i64 = t.get(11..13)?.parse().ok()?;
+        let m: i64 = t.get(14..16)?.parse().ok()?;
+        let sc: i64 = t.get(17..19)?.parse().ok()?;
+        (h, m, sc)
+    } else {
+        (0, 0, 0)
+    };
+
+    let days = civil_to_days(year, month, day);
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+/// Howard Hinnant's civil-to-days algorithm (days relative to 1970-01-01).
+pub fn civil_to_days(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u32;
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + i64::from(doe) - 719_468
+}
+
+/// Formats a compact countdown duration (`6d 22h`, `3h 59m`, `42m`, `18s`) modeled on `omp /usage`.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn format_duration_secs(secs: i64) -> String {
+    if secs <= 0 {
+        return "now".to_string();
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    if days > 0 {
+        if hours > 0 {
+            format!("{days}d {hours}h")
+        } else {
+            format!("{days}d")
+        }
+    } else if hours > 0 {
+        if mins > 0 {
+            format!("{hours}h {mins}m")
+        } else {
+            format!("{hours}h")
+        }
+    } else if mins > 0 {
+        format!("{mins}m")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn format_reset_countdown(resets_at: &str, now_unix: i64) -> Option<String> {
+    let target = rfc3339_to_unix(resets_at)?;
+    Some(format_duration_secs(target - now_unix))
 }
 
 #[derive(Debug, Serialize)]
@@ -199,7 +335,7 @@ pub struct UsageSnapshot {
     pub tokens: Option<TokenUsage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
-    /// Sanitized provider-specific summary (never contains credentials/tokens).
+    /// Sanitized provider-specific summary or user-shaped custom JSON (never contains credentials).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub details: Option<Value>,
 }

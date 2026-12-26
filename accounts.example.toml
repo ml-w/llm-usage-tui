@@ -1,9 +1,9 @@
 # Example configuration for llm-usage-server.
 # Copy to `accounts.toml` (or set USAGE_CONFIG_PATH=/path/to/accounts.toml).
 #
-# Secrets can be inline strings or `env:VAR_NAME` references so you never have to
-# store plaintext tokens on Synology Drive. You can also add or remove accounts at
-# runtime via the TUI (`[a]` / `[d]`) or REST API (`POST /api/accounts`, `DELETE /api/accounts/{id}`).
+# Secrets can be inline strings, `env:VAR_NAME`, or `.config:KEY_NAME` references so you
+# never store plaintext tokens in cloud-synced files. Manage accounts & UI preferences via
+# TUI (`[a]`/`[c]`/`[d]`/`[s]`), `./scripts/run.sh config`, or REST API.
 
 # 1. Google Antigravity (via official `agy usage --json` CLI)
 [[accounts]]
@@ -134,17 +134,17 @@ cache_ttl_secs = 120
 [accounts.auth]
 api_key = "env:SILICONFLOW_API_KEY"
 
-# 13. GitHub Copilot (`api.github.com/copilot_internal/user`)
+# 13. GitHub Copilot (`omp usage` or `api.github.com/copilot_internal/user`)
 [[accounts]]
 id = "copilot-main"
 provider = "github_copilot"
 label = "GitHub Copilot"
 cache_ttl_secs = 300
 [accounts.auth]
-token = "env:GITHUB_COPILOT_TOKEN"
+mode = "omp" # or provide `token = "env:GITHUB_COPILOT_TOKEN"`
 # api_base = "https://api.github.com" # override for GitHub Enterprise
 
-# ── 13. Custom Plain-Text Endpoint + `.config` Bearer Auth ──────────────────
+# ── 14. Custom Plain-Text Endpoint + `.config` Bearer Auth + Custom Returned JSON
 # Construct interactively with `./scripts/run.sh custom-endpoint` or `[c]` in TUI.
 [[accounts]]
 id = "custom-gateway"
@@ -157,8 +157,11 @@ cache_ttl_secs = 120
 config_file = "endpoints/custom.example.conf"
 credential_file = ".config"
 credential_key = "CUSTOM_GATEWAY_BEARER_TOKEN"
+# Optional returned JSON overrides (can also live in `endpoints/<id>.conf`):
+# response_fields = "plan:data.plan, remaining:data.remaining_credits"
+# response_template = '{"plan":"${data.plan}","remaining":"${data.remaining_credits}"}'
 
-# ── 14. Poe API Points Balance & 30-Day Query History ────────────────────────
+# ── 15. Poe API Points Balance, Plan Total (1.25M) & Plan Reset Date ──────────
 [[accounts]]
 id = "poe-main"
 provider = "poe"
@@ -167,5 +170,8 @@ enabled = false
 cache_ttl_secs = 120
 
 [accounts.auth]
-api_key = "env:POE_API_KEY"   # or ".config:POE_API_KEY"
-# point_limit = 1000000       # Optional: set plan cap to render % quota bar
+api_key = "env:POE_API_KEY"       # or ".config:POE_API_KEY"
+# plan_total_points = "1.25M"     # Short-form (`1.25M`, `1M`, `660K`) or integer plan cap
+# reset_day = 15                  # Monthly billing renewal day (1..31) or `plan_reset_date`
+# reset_cycle = "monthly"         # "monthly" or "daily" (auto-read from API/headers when present)
+# subscription_url = "https://api.poe.com/usage/subscription" # Optional plan metadata endpoint

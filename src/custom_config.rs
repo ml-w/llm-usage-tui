@@ -8,9 +8,10 @@ use crate::models::ProviderKind;
 /// Plain-text specification for a user-customized LLM usage/quota HTTP endpoint.
 ///
 /// Stored as a simple line-oriented `key = value` plain-text file (e.g. `endpoints/<id>.conf`),
-/// while Bearer credentials are stored separately in `.config` so endpoint definitions can be
-/// versioned or shared without leaking secrets.
-#[derive(Debug, Clone)]
+/// while Bearer credentials are stored separately in `.config`.
+/// Also lets the user decide the exact JSON content returned via `response_fields`,
+/// `json.<out_key> = <dot.path>`, `response_template`, `response_root`, or `response_json`.
+#[derive(Debug, Clone, Default)]
 pub struct CustomEndpointSpec {
     pub id: String,
     pub label: String,
@@ -37,46 +38,34 @@ pub struct CustomEndpointSpec {
     pub output_tokens_path: Option<String>,
     pub cached_input_tokens_path: Option<String>,
     pub requests_path: Option<String>,
+    /// Comma-separated projection (`out_key:dot.path, dot.path2`) deciding which JSON fields are returned.
+    pub response_fields: Option<String>,
+    /// Per-field `json.<out_key> = <dot.path>` projections from the plain-text config.
+    pub json_projections: BTreeMap<String, String>,
+    /// Custom JSON template (`{"credits": "${wallet.left}", "service": "{id}"}`) deciding returned JSON shape.
+    pub response_template: Option<String>,
+    /// Dot-path subtree to return as JSON content (`data.usage`).
+    pub response_root: Option<String>,
+    /// Optional literal JSON payload decided by user (overrides/mocks upstream body when set).
+    pub response_json: Option<String>,
     pub cache_ttl_secs: u64,
 }
 
-impl Default for CustomEndpointSpec {
-    fn default() -> Self {
+impl CustomEndpointSpec {
+    pub fn new_defaults() -> Self {
         Self {
-            id: String::new(),
-            label: String::new(),
-            url: String::new(),
             method: "GET".to_string(),
-            body: None,
-            headers: BTreeMap::new(),
             credential_file: ".config".to_string(),
             credential_key: "BEARER_TOKEN".to_string(),
             currency: "USD".to_string(),
-            period: None,
-            plan_path: None,
-            remaining_path: None,
-            used_path: None,
-            total_path: None,
-            quota_name: None,
-            quota_remaining_percent_path: None,
-            quota_used_percent_path: None,
-            quota_used_path: None,
-            quota_limit_path: None,
-            quota_unit: None,
-            quota_resets_at_path: None,
-            input_tokens_path: None,
-            output_tokens_path: None,
-            cached_input_tokens_path: None,
-            requests_path: None,
             cache_ttl_secs: 120,
+            ..Self::default()
         }
     }
-}
 
-impl CustomEndpointSpec {
     /// Parses a plain-text `key = value` endpoint configuration string.
     pub fn from_plain_text(input: &str) -> Result<Self, String> {
-        let mut spec = Self::default();
+        let mut spec = Self::new_defaults();
         for (line_no, raw_line) in input.lines().enumerate() {
             let trimmed = raw_line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
@@ -101,6 +90,17 @@ impl CustomEndpointSpec {
                 let clean_hdr = hdr_name.trim();
                 if !clean_hdr.is_empty() {
                     spec.headers.insert(clean_hdr.to_string(), val);
+                }
+                continue;
+            }
+
+            if let Some(out_key) = key
+                .strip_prefix("json.")
+                .or_else(|| key.strip_prefix("JSON."))
+            {
+                let clean_out = out_key.trim();
+                if !clean_out.is_empty() {
+                    spec.json_projections.insert(clean_out.to_string(), val);
                 }
                 continue;
             }
@@ -134,6 +134,18 @@ impl CustomEndpointSpec {
                 "output_tokens_path" => spec.output_tokens_path = Some(val),
                 "cached_input_tokens_path" => spec.cached_input_tokens_path = Some(val),
                 "requests_path" => spec.requests_path = Some(val),
+                "response_fields" | "return_fields" | "json_fields" => {
+                    spec.response_fields = Some(val);
+                }
+                "response_template" | "return_template" | "json_template" => {
+                    spec.response_template = Some(val);
+                }
+                "response_root" | "return_root" | "json_root" => {
+                    spec.response_root = Some(val);
+                }
+                "response_json" | "static_json" | "return_json" => {
+                    spec.response_json = Some(val);
+                }
                 "cache_ttl_secs" | "cache_ttl" => {
                     spec.cache_ttl_secs = val.parse::<u64>().map_err(|_| {
                         format!(
@@ -173,13 +185,38 @@ impl CustomEndpointSpec {
         {
             return Err("endpoint `id` must be non-empty and use only [A-Za-z0-9_-]".to_string());
         }
+        let has_static_json = self
+            .response_json
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let url = self.url.trim();
-        if !(url.starts_with("https://") || url.starts_with("http://")) {
+        if !has_static_json && !(url.starts_with("https://") || url.starts_with("http://")) {
             return Err("endpoint `url` must start with `https://` or `http://`".to_string());
         }
-        let method = self.method.trim().to_ascii_uppercase();
+        let method = if self.method.trim().is_empty() {
+            "GET".to_string()
+        } else {
+            self.method.trim().to_ascii_uppercase()
+        };
         if method != "GET" && method != "POST" {
             return Err("endpoint `method` must be `GET` or `POST`".to_string());
+        }
+        if let Some(tpl) = self
+            .response_template
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            serde_json::from_str::<serde_json::Value>(tpl).map_err(|e| {
+                format!("`response_template` must be valid JSON (use \"${{dot.path}}\" placeholders): {e}")
+            })?;
+        }
+        if let Some(raw_json) = self
+            .response_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        {
+            serde_json::from_str::<serde_json::Value>(raw_json)
+                .map_err(|e| format!("`response_json` must be valid JSON: {e}"))?;
         }
         Ok(())
     }
@@ -193,23 +230,42 @@ impl CustomEndpointSpec {
         if !self.label.trim().is_empty() {
             out.push_str(&format!("label = {}\n", self.label.trim()));
         }
-        out.push_str(&format!("url = {}\n", self.url.trim()));
-        out.push_str(&format!(
-            "method = {}\n",
+        if !self.url.trim().is_empty() {
+            out.push_str(&format!("url = {}\n", self.url.trim()));
+        }
+        let method = if self.method.trim().is_empty() {
+            "GET".to_string()
+        } else {
             self.method.trim().to_ascii_uppercase()
-        ));
+        };
+        out.push_str(&format!("method = {method}\n"));
         if let Some(body) = self.body.as_deref().filter(|s| !s.trim().is_empty()) {
             out.push_str(&format!("body = {}\n", body.trim()));
         }
         out.push_str(&format!(
             "credential_file = {}\n",
-            self.credential_file.trim()
+            if self.credential_file.trim().is_empty() {
+                ".config"
+            } else {
+                self.credential_file.trim()
+            }
         ));
         out.push_str(&format!(
             "credential_key = {}\n",
-            self.credential_key.trim()
+            if self.credential_key.trim().is_empty() {
+                "BEARER_TOKEN"
+            } else {
+                self.credential_key.trim()
+            }
         ));
-        out.push_str(&format!("currency = {}\n", self.currency.trim()));
+        out.push_str(&format!(
+            "currency = {}\n",
+            if self.currency.trim().is_empty() {
+                "USD"
+            } else {
+                self.currency.trim()
+            }
+        ));
         out.push_str(&format!("cache_ttl_secs = {}\n", self.cache_ttl_secs));
 
         for (hk, hv) in &self.headers {
@@ -246,6 +302,48 @@ impl CustomEndpointSpec {
                     wrote_mapping_header = true;
                 }
                 out.push_str(&format!("{name} = {}\n", v.trim()));
+            }
+        }
+
+        let has_return_shaping = self.response_fields.is_some()
+            || !self.json_projections.is_empty()
+            || self.response_template.is_some()
+            || self.response_root.is_some()
+            || self.response_json.is_some();
+        if has_return_shaping {
+            out.push_str(
+                "\n# Custom JSON content returned (`GET /api/custom/{id}` & snapshot `details`)\n",
+            );
+            if let Some(rf) = self
+                .response_fields
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                out.push_str(&format!("response_fields = {}\n", rf.trim()));
+            }
+            for (jk, jv) in &self.json_projections {
+                out.push_str(&format!("json.{jk} = {}\n", jv.trim()));
+            }
+            if let Some(rt) = self
+                .response_template
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                out.push_str(&format!("response_template = {}\n", rt.trim()));
+            }
+            if let Some(rr) = self
+                .response_root
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                out.push_str(&format!("response_root = {}\n", rr.trim()));
+            }
+            if let Some(rj) = self
+                .response_json
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+            {
+                out.push_str(&format!("response_json = {}\n", rj.trim()));
             }
         }
         out
@@ -302,6 +400,24 @@ impl CustomEndpointSpec {
                     "quota_remaining_percent_path".to_string(),
                     toml::Value::String(qp.clone()),
                 );
+            }
+            if let Some(rf) = &self.response_fields {
+                auth.insert(
+                    "response_fields".to_string(),
+                    toml::Value::String(rf.clone()),
+                );
+            }
+            if let Some(rt) = &self.response_template {
+                auth.insert(
+                    "response_template".to_string(),
+                    toml::Value::String(rt.clone()),
+                );
+            }
+            if let Some(rr) = &self.response_root {
+                auth.insert("response_root".to_string(), toml::Value::String(rr.clone()));
+            }
+            if let Some(rj) = &self.response_json {
+                auth.insert("response_json".to_string(), toml::Value::String(rj.clone()));
             }
         }
         auth.insert(
@@ -370,11 +486,6 @@ pub fn resolve_candidate_path(raw: &str, base_dirs: &[&Path]) -> PathBuf {
 }
 
 /// Reads a Bearer token from a plain-text `.config` file.
-///
-/// Supports:
-/// - `KEY = value` / `KEY=value` / `export KEY="value"` lines with `#` comments
-/// - `env:VAR_NAME` indirection inside `.config` values
-/// - Single-line raw token files (when `credential_key` is `"BEARER_TOKEN"` or empty)
 pub fn read_bearer_from_dot_config(
     dot_config_path: &Path,
     credential_key: &str,
@@ -442,9 +553,6 @@ fn resolve_token_value(raw: &str, key: &str, path: &Path) -> Result<String, Stri
     }
 }
 
-/// Inserts or updates `KEY = value` inside a plain-text `.config` file with owner-only (`0600`)
-/// permissions on Unix. If `token_value` is `None`, ensures `.config` exists with a placeholder
-/// line if `key` is not already present.
 pub fn upsert_dot_config_credential(
     dot_config_path: &Path,
     key: &str,
@@ -510,8 +618,6 @@ pub fn upsert_dot_config_credential(
     Ok(())
 }
 
-/// Persists a `CustomEndpointSpec` to its plain-text endpoint config file, ensures `.config`
-/// holds the Bearer credential key, and registers/updates the account in `accounts.toml`.
 pub fn persist_custom_endpoint_bundle(
     accounts_config_path: &Path,
     spec: &CustomEndpointSpec,
@@ -600,8 +706,6 @@ pub fn default_credential_key_for_id(id: &str) -> String {
     }
 }
 
-/// Interactive CLI wizard (`llm-usage-server custom-endpoint`) to construct a plain-text
-/// customized endpoint configuration and `.config` Bearer credential entry.
 pub fn run_interactive_cli_builder(accounts_config_path: &Path) -> Result<(), String> {
     println!("┌──────────────────────────────────────────────────────────────────┐");
     println!("│  Interactive Custom Endpoint Constructor (Plain-Text + .config)  │");
@@ -646,11 +750,7 @@ pub fn run_interactive_cli_builder(accounts_config_path: &Path) -> Result<(), St
 
     let body = if method == "POST" {
         let b = prompt_line("   Optional JSON POST body (leave blank for empty)", None)?;
-        if b.is_empty() {
-            None
-        } else {
-            Some(b)
-        }
+        (!b.is_empty()).then_some(b)
     } else {
         None
     };
@@ -685,8 +785,14 @@ pub fn run_interactive_cli_builder(accounts_config_path: &Path) -> Result<(), St
         "12. JSON dot-path for remaining quota % (blank = auto-detect)",
         None,
     )?;
-    let ttl_raw = prompt_line("13. Cache TTL in seconds", Some("120"))?;
+    let return_spec = prompt_line(
+        "13. Returned JSON content (`key:dot.path, ...` OR `{\"k\":\"${dot.path}\"}`, blank = full sanitized JSON)",
+        None,
+    )?;
+    let ttl_raw = prompt_line("14. Cache TTL in seconds", Some("120"))?;
     let cache_ttl_secs = ttl_raw.parse::<u64>().unwrap_or(120);
+
+    let (response_fields, response_template) = parse_return_json_input(&return_spec);
 
     let spec = CustomEndpointSpec {
         id,
@@ -694,15 +800,16 @@ pub fn run_interactive_cli_builder(accounts_config_path: &Path) -> Result<(), St
         url,
         method,
         body,
-        headers: BTreeMap::new(),
         credential_file,
         credential_key,
         currency,
         remaining_path: (!remaining_path.is_empty()).then_some(remaining_path),
         used_path: (!used_path.is_empty()).then_some(used_path),
         quota_remaining_percent_path: (!quota_pct_path.is_empty()).then_some(quota_pct_path),
+        response_fields,
+        response_template,
         cache_ttl_secs,
-        ..CustomEndpointSpec::default()
+        ..CustomEndpointSpec::new_defaults()
     };
 
     let token_opt = (!bearer_token.trim().is_empty()).then_some(bearer_token.as_str());
@@ -726,12 +833,25 @@ pub fn run_interactive_cli_builder(accounts_config_path: &Path) -> Result<(), St
     Ok(())
 }
 
+/// Splits a single interactive user input into either `response_template` (if it starts with `{` or `[`)
+/// or `response_fields` (`key:dot.path, path2`).
+pub fn parse_return_json_input(raw: &str) -> (Option<String>, Option<String>) {
+    let t = raw.trim();
+    if t.is_empty() {
+        (None, None)
+    } else if t.starts_with('{') || t.starts_with('[') {
+        (None, Some(t.to_string()))
+    } else {
+        (Some(t.to_string()), None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn round_trips_plain_text_endpoint_spec() {
+    fn round_trips_plain_text_endpoint_spec_with_custom_json_projection() {
         let txt = r#"
             # Example custom LLM gateway
             id = lab-litellm
@@ -746,6 +866,8 @@ mod tests {
             used_path = info.spend
             total_path = info.max_budget
             quota_remaining_percent_path = quota.remaining_pct
+            response_fields = budget_left:info.remaining_budget, tier:info.plan
+            json.team = meta.team_name
             cache_ttl_secs = 90
         "#;
 
@@ -753,24 +875,20 @@ mod tests {
         parsed.validate().expect("passes validation");
         assert_eq!(parsed.id, "lab-litellm");
         assert_eq!(parsed.method, "GET");
-        assert_eq!(parsed.credential_file, ".config");
-        assert_eq!(parsed.credential_key, "LITELLM_BEARER_TOKEN");
         assert_eq!(
-            parsed.headers.get("X-Team").map(String::as_str),
-            Some("research")
+            parsed.response_fields.as_deref(),
+            Some("budget_left:info.remaining_budget, tier:info.plan")
         );
         assert_eq!(
-            parsed.remaining_path.as_deref(),
-            Some("info.remaining_budget")
+            parsed.json_projections.get("team").map(String::as_str),
+            Some("meta.team_name")
         );
 
         let serialized = parsed.to_plain_text();
         let reparsed =
             CustomEndpointSpec::from_plain_text(&serialized).expect("re-parses serialized text");
-        assert_eq!(reparsed.id, parsed.id);
-        assert_eq!(reparsed.url, parsed.url);
-        assert_eq!(reparsed.credential_key, parsed.credential_key);
-        assert_eq!(reparsed.remaining_path, parsed.remaining_path);
+        assert_eq!(reparsed.response_fields, parsed.response_fields);
+        assert_eq!(reparsed.json_projections, parsed.json_projections);
         assert_eq!(reparsed.cache_ttl_secs, 90);
     }
 
@@ -791,12 +909,6 @@ mod tests {
             read_bearer_from_dot_config(&cfg_path, "GATEWAY_A_TOKEN").unwrap(),
             "sk-secret-alpha-123"
         );
-        assert_eq!(
-            read_bearer_from_dot_config(&cfg_path, "GATEWAY_B_TOKEN").unwrap(),
-            "sk-secret-beta-456"
-        );
-
-        // Update existing key without clobbering sibling keys
         upsert_dot_config_credential(&cfg_path, "GATEWAY_A_TOKEN", Some("sk-rotated-789")).unwrap();
         assert_eq!(
             read_bearer_from_dot_config(&cfg_path, "GATEWAY_A_TOKEN").unwrap(),

@@ -1,10 +1,14 @@
 mod cache;
 mod config;
 mod custom_config;
+#[cfg(feature = "tui")]
+mod dashboard;
+mod history;
 mod models;
 mod providers;
 #[cfg(feature = "tui")]
 mod tui;
+mod ui_config;
 
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
@@ -28,10 +32,16 @@ use crate::custom_config::{
     default_credential_key_for_id, persist_custom_endpoint_bundle, run_interactive_cli_builder,
     CustomEndpointSpec,
 };
+use crate::history::{
+    append_snapshots_to_history, clear_daemon_heartbeat, daemon_state_file_for, history_file_for,
+    load_history_samples, read_active_daemon, write_daemon_heartbeat, DaemonHeartbeat,
+    HistoryApiResponse,
+};
 use crate::models::{
     AccountSummary, AggregatedUsageResponse, ProviderInfo, ProviderKind, QueryStatus, UsageSnapshot,
 };
-use crate::providers::{fetch_account_usage, now_rfc3339};
+use crate::providers::{fetch_account_usage, now_rfc3339, now_unix_secs, unix_to_rfc3339};
+use crate::ui_config::load_ui_settings;
 
 struct AppState {
     config_path: PathBuf,
@@ -83,10 +93,17 @@ struct SingleUsageParams {
 }
 
 #[derive(Debug, Deserialize)]
+struct HistoryQueryParams {
+    account_id: Option<String>,
+    hours: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct CreateCustomEndpointRequest {
     id: String,
     #[serde(default)]
     label: String,
+    #[serde(default)]
     url: String,
     #[serde(default)]
     method: Option<String>,
@@ -129,19 +146,32 @@ struct CreateCustomEndpointRequest {
     #[serde(default)]
     requests_path: Option<String>,
     #[serde(default)]
+    response_fields: Option<String>,
+    #[serde(default)]
+    json_projections: BTreeMap<String, String>,
+    #[serde(default)]
+    response_template: Option<String>,
+    #[serde(default)]
+    response_root: Option<String>,
+    #[serde(default)]
+    response_json: Option<String>,
+    #[serde(default)]
     cache_ttl_secs: Option<u64>,
 }
 
 fn print_help() {
     println!(
         "llm-usage-server v{}\n\
-         Ultra-lightweight Rust HTTP server & TUI for LLM provider usage and quotas.\n\n\
+         Ultra-lightweight Rust HTTP server, time-series daemon & TUI for LLM provider usage.\n\n\
          USAGE:\n\
-         \x20 llm-usage-server                        Start HTTP API server\n\
-         \x20 llm-usage-server tui [--server <URL>]   Launch interactive terminal UI\n\
-         \x20 llm-usage-server custom-endpoint        Interactive plain-text custom endpoint wizard\n\
-         \x20 llm-usage-server --version | -V         Print version\n\
-         \x20 llm-usage-server --help | -h            Print this help\n\n\
+         \x20 llm-usage-server                         Start HTTP API server (+ background history recorder)\n\
+         \x20 llm-usage-server tui [--server <URL>]    Launch interactive omp `/usage` dashboard & TUI\n\
+         \x20 llm-usage-server config                  Open interactive Preferences (theme, display, daemon)\n\
+         \x20 llm-usage-server daemon [--interval <s>] Run headless time-paired usage recording daemon\n\
+         \x20 llm-usage-server daemon status           Inspect active recording daemon & sample count\n\
+         \x20 llm-usage-server custom-endpoint         Interactive plain-text custom endpoint wizard\n\
+         \x20 llm-usage-server --version | -V          Print version\n\
+         \x20 llm-usage-server --help | -h             Print this help\n\n\
          ENVIRONMENT:\n\
          \x20 USAGE_LISTEN_ADDR   Bind address (default: 127.0.0.1:8787)\n\
          \x20 USAGE_CONFIG_PATH   TOML config path (default: accounts.toml)\n\
@@ -170,6 +200,7 @@ async fn main() {
     let config_path = PathBuf::from(
         std::env::var("USAGE_CONFIG_PATH").unwrap_or_else(|_| "accounts.toml".to_string()),
     );
+    let ui_settings = load_ui_settings(&config_path);
 
     if args.first().map(String::as_str).is_some_and(|a| {
         matches!(
@@ -195,25 +226,46 @@ async fn main() {
         .build()
         .expect("failed to initialize HTTP client");
 
-    if args
+    // Dedicated `daemon` subcommand for headless time-paired usage recording
+    if args.first().map(String::as_str) == Some("daemon") {
+        run_daemon_cli(
+            &args[1..],
+            &config_path,
+            http,
+            ui_settings.daemon_interval_secs,
+        )
+        .await;
+        return;
+    }
+
+    let is_config_cmd = args
         .first()
         .map(String::as_str)
-        .is_some_and(|a| a == "tui" || a == "--tui")
-    {
+        .is_some_and(|a| matches!(a, "config" | "settings" | "prefs"));
+    let is_tui_cmd = is_config_cmd
+        || args
+            .first()
+            .map(String::as_str)
+            .is_some_and(|a| a == "tui" || a == "--tui");
+
+    if is_tui_cmd {
         #[cfg(feature = "tui")]
         {
             let remote_url = args
                 .windows(2)
                 .find(|w| w[0] == "--server")
                 .map(|w| w[1].clone());
+            let open_prefs =
+                is_config_cmd || args.iter().any(|a| a == "--config" || a == "--prefs");
             let source = match remote_url {
                 Some(base_url) => tui::TuiSource::Remote {
                     base_url,
                     api_key: server_api_key,
+                    local_settings_anchor: config_path,
                 },
                 None => tui::TuiSource::Local { config_path },
             };
-            if let Err(e) = tui::run_tui(source, http).await {
+            if let Err(e) = tui::run_tui(source, http, open_prefs).await {
                 eprintln!("TUI error: {e}");
                 std::process::exit(1);
             }
@@ -221,6 +273,7 @@ async fn main() {
         }
         #[cfg(not(feature = "tui"))]
         {
+            let _ = is_config_cmd;
             eprintln!(
                 "This binary was built without the `tui` feature. Rebuild with default features enabled."
             );
@@ -247,12 +300,24 @@ async fn main() {
         server_api_key,
     });
 
+    // Spawn background time-paired history recorder alongside HTTP server unless disabled
+    let disable_rec = std::env::var("USAGE_DISABLE_RECORDER")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || ui_settings.daemon_record == "off";
+    let state_file = daemon_state_file_for(&config_path);
+    if !disable_rec {
+        spawn_server_recorder(Arc::clone(&state), ui_settings.daemon_interval_secs.max(30));
+    }
+
     let app = Router::new()
         .route("/health", get(health))
         .route("/api/providers", get(list_providers))
         .route("/api/accounts", get(list_accounts).post(upsert_account))
         .route("/api/accounts/{id}", delete(delete_account))
         .route("/api/custom-endpoints", post(create_custom_endpoint))
+        .route("/api/custom/{id}", get(query_custom_json))
+        .route("/api/history", get(query_history))
         .route("/api/usage", get(query_all_usage))
         .route("/api/usage/{id}", get(query_single_usage))
         .with_state(state);
@@ -270,6 +335,145 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("server exited with error");
+
+    if !disable_rec {
+        clear_daemon_heartbeat(&state_file);
+    }
+}
+
+async fn run_daemon_cli(
+    sub_args: &[String],
+    config_path: &std::path::Path,
+    http: Client,
+    default_interval: u64,
+) {
+    let state_path = daemon_state_file_for(config_path);
+    let hist_path = history_file_for(config_path);
+    let now_secs = now_unix_secs();
+
+    if sub_args.first().map(String::as_str) == Some("status") {
+        let samples = load_history_samples(&hist_path, now_secs - 30 * 86_400, None);
+        if let Some(hb) = read_active_daemon(&state_path, now_secs) {
+            println!(
+                "Daemon ACTIVE (pid {}, mode `{}`, interval {}s, last sample {})",
+                hb.pid,
+                hb.mode,
+                hb.interval_secs,
+                unix_to_rfc3339(hb.last_sample_at)
+            );
+        } else {
+            println!(
+                "Daemon INACTIVE (no fresh heartbeat in {})",
+                state_path.display()
+            );
+        }
+        println!(
+            "Recorded samples (last 30d): {} in {}",
+            samples.len(),
+            hist_path.display()
+        );
+        return;
+    }
+
+    let once = sub_args.iter().any(|a| a == "once" || a == "--once");
+    let interval_secs = sub_args
+        .windows(2)
+        .find(|w| w[0] == "--interval" || w[0] == "-i")
+        .and_then(|w| w[1].parse::<u64>().ok())
+        .unwrap_or(default_interval)
+        .max(15);
+
+    let started_at = now_unix_secs();
+    let mut total_recorded = 0u64;
+    eprintln!(
+        "llm-usage-server recording daemon started (interval={interval_secs}s, history={})",
+        hist_path.display()
+    );
+
+    loop {
+        let ts = now_unix_secs();
+        if let Ok(cfg) = load_config(config_path) {
+            let enabled: Vec<AccountConfig> =
+                cfg.accounts.into_iter().filter(|a| a.enabled).collect();
+            let mut set = JoinSet::new();
+            for acc in enabled {
+                let c = http.clone();
+                set.spawn(async move { fetch_account_usage(&c, &acc).await });
+            }
+            let mut snaps = Vec::new();
+            while let Some(Ok(s)) = set.join_next().await {
+                snaps.push(s);
+            }
+            if let Ok(written) = append_snapshots_to_history(&hist_path, &snaps, ts) {
+                total_recorded += written as u64;
+            }
+        }
+
+        let hb = DaemonHeartbeat {
+            pid: std::process::id(),
+            started_at,
+            last_sample_at: ts,
+            interval_secs,
+            samples_recorded: total_recorded,
+            mode: "daemon".to_string(),
+        };
+        let _ = write_daemon_heartbeat(&state_path, &hb);
+
+        if once {
+            break;
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(interval_secs)) => {}
+            _ = tokio::signal::ctrl_c() => {
+                eprintln!("Stopping usage recording daemon...");
+                break;
+            }
+        }
+    }
+
+    if !once {
+        clear_daemon_heartbeat(&state_path);
+    }
+}
+
+fn spawn_server_recorder(state: Arc<AppState>, interval_secs: u64) {
+    tokio::spawn(async move {
+        let started_at = now_unix_secs();
+        let hist_path = history_file_for(&state.config_path);
+        let state_path = daemon_state_file_for(&state.config_path);
+        let mut total_recorded = 0u64;
+
+        loop {
+            let ts = now_unix_secs();
+            let accounts: Vec<AccountConfig> = {
+                let cfg = state.config.read().await;
+                cfg.accounts.iter().filter(|a| a.enabled).cloned().collect()
+            };
+            let mut set = JoinSet::new();
+            for acc in accounts {
+                let st = Arc::clone(&state);
+                set.spawn(async move { fetch_or_cached(&st, &acc, false).await });
+            }
+            let mut snaps = Vec::new();
+            while let Some(Ok(s)) = set.join_next().await {
+                snaps.push(s);
+            }
+            if let Ok(w) = append_snapshots_to_history(&hist_path, &snaps, ts) {
+                total_recorded += w as u64;
+            }
+            let hb = DaemonHeartbeat {
+                pid: std::process::id(),
+                started_at,
+                last_sample_at: ts,
+                interval_secs,
+                samples_recorded: total_recorded,
+                mode: "http-server".to_string(),
+            };
+            let _ = write_daemon_heartbeat(&state_path, &hb);
+            tokio::time::sleep(Duration::from_secs(interval_secs)).await;
+        }
+    });
 }
 
 async fn shutdown_signal() {
@@ -279,10 +483,14 @@ async fn shutdown_signal() {
 
 async fn health(State(state): State<Arc<AppState>>) -> Json<Value> {
     let count = state.config.read().await.accounts.len();
+    let state_path = daemon_state_file_for(&state.config_path);
+    let daemon = read_active_daemon(&state_path, now_unix_secs());
     Json(json!({
         "status": "ok",
         "accounts_configured": count,
         "providers_supported": ProviderKind::all_info().len(),
+        "daemon_active": daemon.is_some(),
+        "daemon": daemon,
     }))
 }
 
@@ -382,8 +590,13 @@ async fn create_custom_endpoint(
         input_tokens_path: req.input_tokens_path,
         output_tokens_path: req.output_tokens_path,
         requests_path: req.requests_path,
+        response_fields: req.response_fields,
+        json_projections: req.json_projections,
+        response_template: req.response_template,
+        response_root: req.response_root,
+        response_json: req.response_json,
         cache_ttl_secs: req.cache_ttl_secs.unwrap_or(120),
-        ..CustomEndpointSpec::default()
+        ..CustomEndpointSpec::new_defaults()
     };
 
     spec.validate()
@@ -412,6 +625,66 @@ async fn create_custom_endpoint(
             "credential_key": credential_key,
         })),
     ))
+}
+
+/// Returns ONLY the user-decided JSON content shaped by the custom endpoint (`response_template`,
+/// `response_fields`, `json.<key>`, `response_root`, or `response_json`).
+async fn query_custom_json(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(params): Query<SingleUsageParams>,
+) -> Result<Json<Value>, ApiError> {
+    authorize(&state, &headers)?;
+    let account = {
+        let cfg = state.config.read().await;
+        cfg.accounts
+            .iter()
+            .find(|a| a.id == id && a.provider == ProviderKind::Custom)
+            .cloned()
+    }
+    .ok_or_else(|| {
+        err_response(
+            StatusCode::NOT_FOUND,
+            format!("custom endpoint account `{id}` not found"),
+        )
+    })?;
+
+    let snap = fetch_or_cached(&state, &account, params.refresh).await;
+    if matches!(snap.status, QueryStatus::Error) {
+        return Err(err_response(
+            StatusCode::BAD_GATEWAY,
+            snap.error
+                .unwrap_or_else(|| "custom endpoint query failed".to_string()),
+        ));
+    }
+
+    Ok(Json(snap.details.unwrap_or_else(|| json!({}))))
+}
+
+async fn query_history(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(params): Query<HistoryQueryParams>,
+) -> Result<Json<HistoryApiResponse>, ApiError> {
+    authorize(&state, &headers)?;
+    let now_ts = now_unix_secs();
+    let hours = params.hours.unwrap_or(24).clamp(1, 24 * 365);
+    let since_ts = now_ts - (hours as i64 * 3_600);
+    let hist_path = history_file_for(&state.config_path);
+    let state_path = daemon_state_file_for(&state.config_path);
+
+    let daemon = read_active_daemon(&state_path, now_ts);
+    let daemon_active = daemon.is_some();
+    let samples = load_history_samples(&hist_path, since_ts, params.account_id.as_deref());
+
+    Ok(Json(HistoryApiResponse {
+        daemon_active,
+        daemon,
+        since_ts,
+        now_ts,
+        samples,
+    }))
 }
 
 async fn delete_account(

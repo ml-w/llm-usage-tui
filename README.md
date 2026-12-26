@@ -171,7 +171,11 @@ Launch the `ratatui` dashboard either directly against your local `accounts.toml
 | `r` | Refresh accounts (respects server TTL cache in `--server` mode) |
 | `R` | Force live upstream refresh (`?refresh=true`) |
 | `a` | Open **Add / Update Account** modal (`←`/`→` switches provider & pre-fills auth defaults) |
-| `c` | Open interactive **Construct Custom Endpoint** wizard (writes plain-text `endpoints/<id>.conf` + `.config` Bearer entry) |
+| `Tab` | Toggle `omp /usage` **Overview** cards vs **Details** report (in Dashboard view) |
+| `v` | Switch between **`omp /usage` Dashboard** and **Classic Split Table** view |
+| `s` or `,` | Open interactive **Preferences** engine (`Theme`, `Display`, `Daemon & Graph`, `Providers`, `/` search) |
+| `g` | Cycle **Daemon Time-Paired Usage Graph** window (`6h` -> `24h` -> `7d` -> `30d`) |
+| `c` | Open interactive **Construct Custom Endpoint** wizard (`endpoints/<id>.conf` + `.config` Bearer + custom Return JSON) |
 | `d` | Delete selected account (with confirmation dialog) |
 | `f` | Cycle provider filter (`ALL` -> `antigravity` -> `gemini` -> ...) |
 | `q` or `Esc` | Quit TUI (or close active modal) |
@@ -189,7 +193,13 @@ Construct a customized usage/quota endpoint interactively—backed by a plain-te
 ```
 
 1. **Plain-text endpoint file (`endpoints/<id>.conf`)**: Defines `url`, `method` (`GET`/`POST`), `credential_file = .config`, `credential_key`, `currency`, optional `header.<Name>` headers, and optional JSON response dot-paths (`remaining_path`, `used_path`, `total_path`, `quota_remaining_percent_path`, `input_tokens_path`, `output_tokens_path`). Omitted paths fall back to automatic JSON field detection.
-2. **Bearer credential file (`.config`)**: Gitignored plain-text `KEY=token` file (created with `0600` permissions) supplying the `Authorization: Bearer <token>` header. Any provider auth field also accepts `.config:KEY_NAME`.
+2. **User-decided returned JSON**: Shape the exact JSON returned in `raw` and `GET /api/custom/{id}` via `response_fields = key:dot.path, path2`, `json.<key> = <dot.path>`, typed `response_template = {"plan":"${data.plan}"}`, `response_root`, or `response_json`.
+3. **Bearer credential file (`.config`)**: Gitignored plain-text `KEY=token` file (created with `0600` permissions) supplying the `Authorization: Bearer <token>` header. Any provider auth field also accepts `.config:KEY_NAME`.
+
+## Interactive Preferences & Time-Paired Usage Daemon
+
+- **Interactive Preferences (`./scripts/run.sh config` or `s` / `,` in TUI)**: Live-previewed `omp`-modeled themes (`omp-dark`, `omp-light`, `tokyo-night`, `catppuccin`, `nord`, `monochrome`), custom `#RRGGBB` accent hex, symbol sets (`unicode`, `blocks`, `ascii`), short-form numbers (`1.25M`), and Poe plan total / reset-day overrides persisted to `ui_settings.toml`.
+- **Time-Paired Usage Daemon (`./scripts/run.sh daemon --interval 300`)**: Records timestamped quota & balance samples to `usage_history.jsonl` with live heartbeat in `usage_daemon.json` (`./scripts/run.sh daemon status`), automatically enabling the multi-row eighth-block (`▁..█`) time-series graph widget in the TUI.
 
 ## HTTP Server & REST API
 
@@ -218,6 +228,8 @@ Construct a customized usage/quota endpoint interactively—backed by a plain-te
 | `DELETE /api/accounts/{id}` | Deletes an account by `id` and invalidates its cache entry |
 | `GET /api/usage` | Queries all enabled accounts concurrently (`?provider=`, `?refresh=true`, `?include_disabled=true`) |
 | `GET /api/usage/{id}` | Queries a single account by `id` (`?refresh=true`) |
+| `GET /api/custom/{id}` | Returns only the user-shaped JSON payload for a `custom` endpoint (`?refresh=true`) |
+| `GET /api/history` | Returns active daemon heartbeat + time-paired usage samples (`?account_id=`, `?hours=`) |
 
 #### Example: Add an Account Dynamically
 

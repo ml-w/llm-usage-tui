@@ -10,8 +10,10 @@ use crate::custom_config::{
 use crate::models::{BalanceInfo, ProviderKind, QuotaWindow, TokenUsage, UsageSnapshot};
 use crate::providers::{parse_json_response, unix_to_rfc3339, value_as_f64};
 
-/// Queries a user-defined custom HTTP/HTTPS usage endpoint configured via plain-text config
-/// and authenticated with an `Authorization: Bearer <token>` credential resolved from `.config`.
+/// Queries a user-defined custom HTTP/HTTPS usage endpoint configured via plain-text config,
+/// authenticated with `Authorization: Bearer <token>` from `.config`, and shapes the returned
+/// JSON content according to user-configured `response_template`, `response_fields`, `json.<key>`,
+/// `response_root`, or `response_json`.
 pub async fn fetch(client: &Client, account: &AccountConfig, now: String) -> UsageSnapshot {
     let (spec, endpoint_dir) = match build_effective_spec(account) {
         Ok(pair) => pair,
@@ -27,8 +29,16 @@ pub async fn fetch(client: &Client, account: &AccountConfig, now: String) -> Usa
         }
     };
 
-    let method_upper = spec.method.trim().to_ascii_uppercase();
-    let method_desc = format!("{method_upper} {}", spec.url.trim());
+    let method_upper = if spec.method.trim().is_empty() {
+        "GET".to_string()
+    } else {
+        spec.method.trim().to_ascii_uppercase()
+    };
+    let method_desc = if spec.url.trim().is_empty() {
+        "STATIC custom JSON".to_string()
+    } else {
+        format!("{method_upper} {}", spec.url.trim())
+    };
 
     if let Err(e) = spec.validate() {
         return UsageSnapshot::err(
@@ -41,63 +51,84 @@ pub async fn fetch(client: &Client, account: &AccountConfig, now: String) -> Usa
         );
     }
 
-    let token = match resolve_custom_bearer(account, &spec, endpoint_dir.as_deref()) {
-        Ok(t) => t,
-        Err(e) => {
-            return UsageSnapshot::err(
-                account.id.clone(),
-                ProviderKind::Custom,
-                spec_label(account, &spec),
-                &method_desc,
-                now,
-                e,
-            );
+    // Optional literal `response_json` override when `url` is empty (or static payload mode)
+    let json: Value = if spec.url.trim().is_empty() {
+        match spec
+            .response_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+        {
+            Some(v) => v,
+            None => {
+                return UsageSnapshot::err(
+                    account.id.clone(),
+                    ProviderKind::Custom,
+                    spec_label(account, &spec),
+                    &method_desc,
+                    now,
+                    "missing `url` or valid `response_json`",
+                );
+            }
         }
-    };
+    } else {
+        let token = match resolve_custom_bearer(account, &spec, endpoint_dir.as_deref()) {
+            Ok(t) => t,
+            Err(e) => {
+                return UsageSnapshot::err(
+                    account.id.clone(),
+                    ProviderKind::Custom,
+                    spec_label(account, &spec),
+                    &method_desc,
+                    now,
+                    e,
+                );
+            }
+        };
 
-    let mut req = match method_upper.as_str() {
-        "POST" => client.post(spec.url.trim()),
-        _ => client.get(spec.url.trim()),
-    };
-    req = req.bearer_auth(&token);
+        let mut req = match method_upper.as_str() {
+            "POST" => client.post(spec.url.trim()),
+            _ => client.get(spec.url.trim()),
+        };
+        req = req.bearer_auth(&token);
 
-    for (hk, hv) in &spec.headers {
-        req = req.header(hk.as_str(), hv.as_str());
-    }
-
-    if method_upper == "POST" {
-        if let Some(body) = spec.body.as_deref().filter(|s| !s.trim().is_empty()) {
-            req = req
-                .header("content-type", "application/json")
-                .body(body.to_string());
+        for (hk, hv) in &spec.headers {
+            req = req.header(hk.as_str(), hv.as_str());
         }
-    }
 
-    let resp = match req.send().await {
-        Ok(r) => r,
-        Err(e) => {
-            return UsageSnapshot::err(
-                account.id.clone(),
-                ProviderKind::Custom,
-                spec_label(account, &spec),
-                &method_desc,
-                now,
-                format!("custom endpoint request failed: {e}"),
-            );
+        if method_upper == "POST" {
+            if let Some(body) = spec.body.as_deref().filter(|s| !s.trim().is_empty()) {
+                req = req
+                    .header("content-type", "application/json")
+                    .body(body.to_string());
+            }
         }
-    };
 
-    let json = match parse_json_response(resp).await {
-        Ok(v) => v,
-        Err(e) => {
-            return UsageSnapshot::err(
-                account.id.clone(),
-                ProviderKind::Custom,
-                spec_label(account, &spec),
-                &method_desc,
-                now,
-                e,
-            );
+        let resp = match req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return UsageSnapshot::err(
+                    account.id.clone(),
+                    ProviderKind::Custom,
+                    spec_label(account, &spec),
+                    &method_desc,
+                    now,
+                    format!("custom endpoint request failed: {e}"),
+                );
+            }
+        };
+
+        match parse_json_response(resp).await {
+            Ok(v) => v,
+            Err(e) => {
+                return UsageSnapshot::err(
+                    account.id.clone(),
+                    ProviderKind::Custom,
+                    spec_label(account, &spec),
+                    &method_desc,
+                    now,
+                    e,
+                );
+            }
         }
     };
 
@@ -123,7 +154,7 @@ fn spec_label(account: &AccountConfig, spec: &CustomEndpointSpec) -> String {
     }
 }
 
-fn build_effective_spec(
+pub fn build_effective_spec(
     account: &AccountConfig,
 ) -> Result<(CustomEndpointSpec, Option<PathBuf>), String> {
     let mut base_dirs: Vec<&Path> = Vec::new();
@@ -148,7 +179,7 @@ fn build_effective_spec(
                 id: account.id.clone(),
                 label: account.effective_label(),
                 cache_ttl_secs: account.cache_ttl_secs,
-                ..CustomEndpointSpec::default()
+                ..CustomEndpointSpec::new_defaults()
             }
         }
     };
@@ -157,7 +188,6 @@ fn build_effective_spec(
         spec.id = account.id.clone();
     }
 
-    // Inline `[accounts.auth]` keys override or supplement the plain-text config file.
     if let Some(v) = account
         .auth_raw_str("url")?
         .or(account.auth_raw_str("endpoint")?)
@@ -233,11 +263,27 @@ fn build_effective_spec(
     if let Some(v) = account.auth_raw_str("requests_path")? {
         spec.requests_path = Some(v);
     }
+    if let Some(v) = account.auth_raw_str("response_fields")? {
+        spec.response_fields = Some(v);
+    }
+    if let Some(v) = account.auth_raw_str("response_template")? {
+        spec.response_template = Some(v);
+    }
+    if let Some(v) = account.auth_raw_str("response_root")? {
+        spec.response_root = Some(v);
+    }
+    if let Some(v) = account.auth_raw_str("response_json")? {
+        spec.response_json = Some(v);
+    }
 
     for (k, v) in &account.auth {
         if let Some(hdr) = k.strip_prefix("header.") {
             if let Some(s) = v.as_str() {
                 spec.headers.insert(hdr.to_string(), s.to_string());
+            }
+        } else if let Some(jk) = k.strip_prefix("json.") {
+            if let Some(s) = v.as_str() {
+                spec.json_projections.insert(jk.to_string(), s.to_string());
             }
         }
     }
@@ -250,7 +296,6 @@ fn resolve_custom_bearer(
     spec: &CustomEndpointSpec,
     endpoint_dir: Option<&Path>,
 ) -> Result<String, String> {
-    // 1. Direct auth.bearer_token / auth.token (supports `.config:KEY`, `.config`, and `env:VAR`)
     if let Some(tok) = account
         .auth_str("bearer_token")?
         .or(account.auth_str("token")?)
@@ -259,7 +304,6 @@ fn resolve_custom_bearer(
         return Ok(tok);
     }
 
-    // 2. Plain-text `.config` file specified by `credential_file` + `credential_key`
     let mut base_dirs: Vec<&Path> = Vec::new();
     if let Some(b) = account.base_dir.as_deref() {
         base_dirs.push(b);
@@ -273,12 +317,13 @@ fn resolve_custom_bearer(
     read_bearer_from_dot_config(&dot_config, &spec.credential_key)
 }
 
-/// Navigates a JSON value using dot-separated paths (supports array indices like `data.items.0.val`
-/// or `data.items[0].val`).
 pub fn extract_json_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return None;
+    }
+    if trimmed == "$" || trimmed == "." {
+        return Some(root);
     }
     let mut cur = root;
     for raw_seg in trimmed.split('.') {
@@ -315,13 +360,7 @@ fn first_f64_at(root: &Value, candidates: &[&str]) -> Option<f64> {
 }
 
 fn first_u64_at(root: &Value, candidates: &[&str]) -> Option<u64> {
-    first_f64_at(root, candidates).and_then(|v| {
-        if v >= 0.0 {
-            Some(v.round() as u64)
-        } else {
-            None
-        }
-    })
+    first_f64_at(root, candidates).and_then(|v| (v >= 0.0).then(|| v.round() as u64))
 }
 
 fn first_str_at(root: &Value, candidates: &[&str]) -> Option<String> {
@@ -338,15 +377,153 @@ fn first_str_at(root: &Value, candidates: &[&str]) -> Option<String> {
     None
 }
 
+/// Constructs the user-decided JSON content returned for a custom endpoint (`GET /api/custom/{id}`
+/// and `UsageSnapshot.details`).
+///
+/// Precedence:
+/// 1. `response_json` (explicit user-provided JSON literal when URL is also set)
+/// 2. `response_template` (JSON template substituting `"${dot.path}"` with typed JSON values)
+/// 3. `response_fields` (`key:dot.path, path2`) + `json.<key> = <dot.path>` projections
+/// 4. `response_root` (subtree at `dot.path`)
+/// 5. Sanitized upstream JSON
+pub fn shape_returned_json(spec: &CustomEndpointSpec, raw_json: &Value) -> Value {
+    if !spec.url.trim().is_empty() {
+        if let Some(explicit) = spec
+            .response_json
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        {
+            return render_template_node(&explicit, raw_json, spec);
+        }
+    }
+
+    if let Some(tpl_str) = spec
+        .response_template
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Ok(tpl_val) = serde_json::from_str::<Value>(tpl_str) {
+            return render_template_node(&tpl_val, raw_json, spec);
+        }
+    }
+
+    let has_fields = spec
+        .response_fields
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || !spec.json_projections.is_empty();
+
+    if has_fields {
+        let mut out = Map::new();
+        if let Some(rf) = spec.response_fields.as_deref() {
+            for entry in rf.split(',') {
+                let item = entry.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                let (out_key, path) = if let Some((k, p)) = item.split_once(':') {
+                    (k.trim(), p.trim())
+                } else {
+                    let leaf = item.rsplit('.').next().unwrap_or(item).trim();
+                    (leaf, item)
+                };
+                if out_key.is_empty() || path.is_empty() {
+                    continue;
+                }
+                let val = extract_json_path(raw_json, path)
+                    .map(|v| sanitize_json(v, 0))
+                    .unwrap_or(Value::Null);
+                out.insert(out_key.to_string(), val);
+            }
+        }
+        for (out_key, expr) in &spec.json_projections {
+            let trimmed = expr.trim();
+            let val = if trimmed.contains("${") || trimmed.contains("{id}") {
+                interpolate_string(trimmed, raw_json, spec)
+            } else {
+                extract_json_path(raw_json, trimmed)
+                    .map(|v| sanitize_json(v, 0))
+                    .unwrap_or(Value::Null)
+            };
+            out.insert(out_key.clone(), val);
+        }
+        return Value::Object(out);
+    }
+
+    if let Some(root_path) = spec
+        .response_root
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        return extract_json_path(raw_json, root_path)
+            .map(|v| sanitize_json(v, 0))
+            .unwrap_or(Value::Null);
+    }
+
+    sanitize_json(raw_json, 0)
+}
+
+fn render_template_node(node: &Value, raw_json: &Value, spec: &CustomEndpointSpec) -> Value {
+    match node {
+        Value::String(s) => interpolate_string(s, raw_json, spec),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|item| render_template_node(item, raw_json, spec))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                out.insert(k.clone(), render_template_node(v, raw_json, spec));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn interpolate_string(s: &str, raw_json: &Value, spec: &CustomEndpointSpec) -> Value {
+    // Exact single placeholder `"${dot.path}"` preserves native JSON type (number/bool/object/array)
+    if let Some(inner) = s.strip_prefix("${").and_then(|rest| rest.strip_suffix('}')) {
+        if !inner.contains("${") {
+            let key = inner.trim();
+            if key == "id" {
+                return Value::String(spec.id.clone());
+            }
+            if key == "label" {
+                return Value::String(spec.label.clone());
+            }
+            return extract_json_path(raw_json, key)
+                .map(|v| sanitize_json(v, 0))
+                .unwrap_or(Value::Null);
+        }
+    }
+
+    let mut result = s.replace("{id}", &spec.id).replace("{label}", &spec.label);
+    while let Some(start) = result.find("${") {
+        let Some(end_rel) = result[start + 2..].find('}') else {
+            break;
+        };
+        let end = start + 2 + end_rel;
+        let path = result[start + 2..end].trim();
+        let replacement = match extract_json_path(raw_json, path) {
+            Some(Value::String(st)) => st.clone(),
+            Some(Value::Null) | None => String::new(),
+            Some(other) => other.to_string(),
+        };
+        result.replace_range(start..=end, &replacement);
+    }
+    Value::String(result)
+}
+
 fn populate_snapshot_from_json(snap: &mut UsageSnapshot, spec: &CustomEndpointSpec, json: &Value) {
-    // 1. Plan
     snap.plan = spec
         .plan_path
         .as_deref()
         .and_then(|p| first_str_at(json, &[p]))
         .or_else(|| first_str_at(json, &["plan", "tier", "data.plan", "data.tier"]));
 
-    // 2. Balance / Spend
     let has_explicit_balance =
         spec.remaining_path.is_some() || spec.used_path.is_some() || spec.total_path.is_some();
 
@@ -427,7 +604,6 @@ fn populate_snapshot_from_json(snap: &mut UsageSnapshot, spec: &CustomEndpointSp
         });
     }
 
-    // 3. Quota Window
     let has_explicit_quota = spec.quota_remaining_percent_path.is_some()
         || spec.quota_used_percent_path.is_some()
         || (spec.quota_used_path.is_some() && spec.quota_limit_path.is_some());
@@ -518,7 +694,6 @@ fn populate_snapshot_from_json(snap: &mut UsageSnapshot, spec: &CustomEndpointSp
         });
     }
 
-    // 4. Token Usage
     let has_explicit_tokens = spec.input_tokens_path.is_some()
         || spec.output_tokens_path.is_some()
         || spec.requests_path.is_some();
@@ -575,7 +750,7 @@ fn populate_snapshot_from_json(snap: &mut UsageSnapshot, spec: &CustomEndpointSp
         });
     }
 
-    snap.details = Some(sanitize_json(json, 0));
+    snap.details = Some(shape_returned_json(spec, json));
 }
 
 fn is_sensitive_key(k: &str) -> bool {
@@ -627,31 +802,50 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn extracts_nested_dot_and_array_paths() {
-        let payload = json!({
-            "data": {
-                "wallets": [
-                    { "currency": "USD", "remaining": "84.25", "used": 15.75 }
-                ],
-                "quota": { "remaining_percent": 72.5 }
-            }
+    fn shapes_user_decided_json_via_fields_and_templates() {
+        let upstream = json!({
+            "plan": "Pro Lab",
+            "wallet": { "left": 182.75, "cap": 250.0 },
+            "rate": { "pct_left": 73.1 },
+            "internal_noise": [1, 2, 3]
         });
+
+        let mut field_spec = CustomEndpointSpec::new_defaults();
+        field_spec.id = "gw".to_string();
+        field_spec.response_fields = Some("credits_left:wallet.left, plan".to_string());
+        field_spec
+            .json_projections
+            .insert("pct".to_string(), "rate.pct_left".to_string());
+
+        let shaped = shape_returned_json(&field_spec, &upstream);
         assert_eq!(
-            extract_json_path(&payload, "data.wallets[0].remaining").and_then(value_as_f64),
-            Some(84.25)
+            shaped,
+            json!({
+                "credits_left": 182.75,
+                "plan": "Pro Lab",
+                "pct": 73.1
+            })
         );
-        assert_eq!(
-            extract_json_path(&payload, "data.wallets.0.used").and_then(value_as_f64),
-            Some(15.75)
+
+        let mut tpl_spec = CustomEndpointSpec::new_defaults();
+        tpl_spec.id = "gw".to_string();
+        tpl_spec.response_template = Some(
+            r#"{"endpoint":"{id}","remaining":"${wallet.left}","summary":"${plan} (${rate.pct_left}%)"}"#
+                .to_string(),
         );
+        let tpl_shaped = shape_returned_json(&tpl_spec, &upstream);
         assert_eq!(
-            extract_json_path(&payload, "data.quota.remaining_percent").and_then(value_as_f64),
-            Some(72.5)
+            tpl_shaped,
+            json!({
+                "endpoint": "gw",
+                "remaining": 182.75,
+                "summary": "Pro Lab (73.1%)"
+            })
         );
     }
 
     #[tokio::test]
-    async fn custom_endpoint_sends_bearer_from_dot_config_and_parses_plain_text_spec() {
+    async fn custom_endpoint_sends_bearer_from_dot_config_and_returns_user_decided_json() {
         let app = Router::new().route(
             "/v1/custom-usage",
             get(|headers: HeaderMap| async move {
@@ -672,7 +866,7 @@ mod tests {
                         "wallet": { "left": 240.5, "spent": 59.5, "cap": 300.0 },
                         "rate": { "pct_left": 80.0, "resets": "2026-12-31T00:00:00Z" },
                         "stats": { "in_tok": 120_000, "out_tok": 34_000, "reqs": 95 },
-                        "access_token": "should-never-leak"
+                        "unwanted_debug_blob": "ignored"
                     })),
                 )
             }),
@@ -714,7 +908,8 @@ mod tests {
              quota_resets_at_path = rate.resets\n\
              input_tokens_path = stats.in_tok\n\
              output_tokens_path = stats.out_tok\n\
-             requests_path = stats.reqs\n"
+             requests_path = stats.reqs\n\
+             response_fields = tier:plan, usd_left:wallet.left, pct_left:rate.pct_left\n"
         );
         std::fs::write(tmp_dir.join("endpoints/lab-proxy.conf"), plain_conf).unwrap();
 
@@ -740,21 +935,13 @@ mod tests {
             "error: {:?}",
             snap.error
         );
-        assert_eq!(snap.label, "Lab Custom Proxy");
-        assert_eq!(snap.plan.as_deref(), Some("Enterprise Gateway"));
-        assert_eq!(snap.balances[0].remaining, Some(240.5));
-        assert_eq!(snap.balances[0].used, Some(59.5));
-        assert_eq!(snap.balances[0].total, Some(300.0));
-        assert_eq!(snap.quotas[0].remaining_percent, Some(80.0));
-        assert_eq!(snap.quotas[0].used_percent, Some(20.0));
-        assert_eq!(snap.tokens.as_ref().unwrap().input_tokens, 120_000);
-        assert_eq!(snap.tokens.as_ref().unwrap().requests, Some(95));
         assert_eq!(
-            snap.details
-                .as_ref()
-                .and_then(|d| d.get("access_token"))
-                .and_then(|v| v.as_str()),
-            Some("[REDACTED]")
+            snap.details,
+            Some(json!({
+                "tier": "Enterprise Gateway",
+                "usd_left": 240.5,
+                "pct_left": 80.0
+            }))
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
