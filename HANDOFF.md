@@ -3,13 +3,13 @@
 - **Local Path**: `/Users/lwong/Library/CloudStorage/SynologyDrive-Source/llm_provider_check`
 - **GitHub Remote**: `https://github.com/ml-w/llm-usage-tui.git`
 - **Last Updated**: `2026-12-26`
-- **Active Branch**: `custom-endpoint`
+- **Active Branch**: `dashboard-and-prefs` (branched from `custom-endpoint`)
 
 ## 1. What Is Built
 
 An ultra-lightweight single-binary Rust HTTP server, time-series recording daemon, and `ratatui` terminal dashboard querying live quotas, rate-limit windows, token usage, and prepaid/point balances across **14 LLM providers** and unlimited accounts per provider.
 
-### Key Features on `custom-endpoint`
+### Key Features on `dashboard-and-prefs`
 
 1. **Poe Plan Total Points (`1.25M` Short-Form) & Plan Reset Dates (`src/providers/poe.rs`, `src/models.rs`)**:
    - Reads plan total points and plan reset timestamps from API JSON fields (`plan_total_points`, `allotted_points`, `allottedPointBalance`, `reset_time`, `messagePointResetTime`), HTTP rate-limit/plan headers, optional `subscription_url`, or `[accounts.auth]` / Preferences overrides (`plan_total_points = "1.25M"`, `plan_tier`, `plan_reset_date`, `reset_day = 1..31`, `reset_cycle = "daily"|"monthly"`).
