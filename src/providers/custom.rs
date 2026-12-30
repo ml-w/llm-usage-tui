@@ -1097,10 +1097,7 @@ mod tests {
         );
         let existing = vec!["poe".to_string()];
         assert_eq!(
-            crate::models::suggest_unique_id_and_label(
-                crate::models::ProviderKind::Poe,
-                &existing,
-            ),
+            crate::models::suggest_unique_id_and_label(crate::models::ProviderKind::Poe, &existing,),
             ("poe-2".to_string(), "Poe 2".to_string())
         );
     }

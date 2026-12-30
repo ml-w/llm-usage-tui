@@ -960,7 +960,10 @@ impl App {
                 return cfg.accounts.into_iter().map(|a| a.id).collect();
             }
         }
-        self.snapshots.iter().map(|s| s.account_id.clone()).collect()
+        self.snapshots
+            .iter()
+            .map(|s| s.account_id.clone())
+            .collect()
     }
 
     fn checked_ago_label(&self) -> String {
@@ -1066,13 +1069,12 @@ impl App {
             if let Ok(cfg) = load_config(config_path) {
                 if let Some(acc) = cfg.accounts.iter().find(|a| a.id == sel.account_id) {
                     if acc.provider == ProviderKind::Custom {
-                        self.modal = Modal::BuildCustom(Box::new(
-                            CustomEndpointForm::from_existing_custom(
+                        self.modal =
+                            Modal::BuildCustom(Box::new(CustomEndpointForm::from_existing_custom(
                                 acc,
                                 sel.details.as_ref(),
                                 ids,
-                            ),
-                        ));
+                            )));
                     } else {
                         self.modal =
                             Modal::AddAccount(AddAccountForm::from_existing_account(acc, ids));
@@ -1365,8 +1367,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> bool {
             }
             KeyCode::Char('c') => {
                 let ids = app.existing_account_ids();
-                app.modal =
-                    Modal::BuildCustom(Box::new(CustomEndpointForm::new_prepopulated(ids)));
+                app.modal = Modal::BuildCustom(Box::new(CustomEndpointForm::new_prepopulated(ids)));
             }
             KeyCode::Char('e') => app.open_edit_selected(),
             KeyCode::Char('d') => {
@@ -1771,8 +1772,10 @@ fn handle_custom_studio_key(app: &mut App, code: KeyCode, modifiers: KeyModifier
                 KeyCode::Char('3') if in_checklist => {
                     if let Some(item) = form.field_choices.get(form.picker_cursor) {
                         form.quota_reset_path = item.path.clone();
-                        form.probe_status =
-                            Some(format!("Bound `{}` -> Quota Reset Timestamp Path", item.path));
+                        form.probe_status = Some(format!(
+                            "Bound `{}` -> Quota Reset Timestamp Path",
+                            item.path
+                        ));
                     }
                 }
                 KeyCode::Tab | KeyCode::Down => {
