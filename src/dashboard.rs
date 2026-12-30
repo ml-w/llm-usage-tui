@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::config::ConfigFile;
@@ -16,7 +16,10 @@ use crate::models::{
     UsageSnapshot,
 };
 use crate::providers::{now_unix_secs, unix_to_rfc3339};
-use crate::ui_config::tui_theme::{ResolvedTheme, ACCENT_OPTIONS, SYMBOL_OPTIONS, THEME_PRESETS};
+use crate::ui_config::tui_theme::{
+    render_meter_spans, resolve_viewport_layout, ResolvedTheme, ACCENT_OPTIONS,
+    METER_STYLE_OPTIONS, PADDING_OPTIONS, SYMBOL_OPTIONS, THEME_PRESETS,
+};
 use crate::ui_config::UiSettings;
 
 const CARD_MIN_WIDTH: usize = 36;
@@ -354,7 +357,9 @@ pub fn draw_omp_dashboard(
     status_notice: &str,
 ) {
     let now_secs = now_unix_secs();
-    let inner_width = area.width.saturating_sub(4) as usize;
+    let vlayout = resolve_viewport_layout(settings, area);
+    let vp = vlayout.viewport;
+    let inner_width = vp.width.saturating_sub(2 + vlayout.frame_pad_x) as usize;
 
     let title = if detail_tab {
         " Usage · Details (omp /usage) "
@@ -452,7 +457,7 @@ pub fn draw_omp_dashboard(
         append_activity_calendar(&mut lines, samples, theme, now_secs, inner_width);
     }
 
-    let body_height = area.height.saturating_sub(5) as usize;
+    let body_height = vp.height.saturating_sub(4 + vlayout.frame_pad_y) as usize;
     let max_scroll = lines.len().saturating_sub(body_height);
     let clamped_scroll = scroll.min(max_scroll);
     let mut visible: Vec<Line> = lines
@@ -465,15 +470,15 @@ pub fn draw_omp_dashboard(
     }
 
     // Divider + `omp`-style key hints footer
-    let rule = "─".repeat(area.width.saturating_sub(2) as usize);
+    let rule = "─".repeat(inner_width);
     visible.push(Line::from(Span::styled(
         rule,
         Style::default().fg(theme.border_muted),
     )));
 
     let hints = Line::from(vec![
-        Span::styled(" [↑↓/jk]", Style::default().fg(theme.border_accent)),
-        Span::styled(" scroll/acct · ", Style::default().fg(theme.dim)),
+        Span::styled("[↑↓]", Style::default().fg(theme.border_accent)),
+        Span::styled(" nav · ", Style::default().fg(theme.dim)),
         Span::styled("[Tab]", Style::default().fg(theme.accent)),
         Span::styled(
             if detail_tab {
@@ -483,21 +488,26 @@ pub fn draw_omp_dashboard(
             },
             Style::default().fg(theme.dim),
         ),
+        Span::styled("[m]", Style::default().fg(theme.accent)),
+        Span::styled(
+            format!(" {} · ", settings.meter_style),
+            Style::default().fg(theme.dim),
+        ),
         Span::styled("[v]", Style::default().fg(theme.border_accent)),
-        Span::styled(" classic · ", Style::default().fg(theme.dim)),
+        Span::styled(" split · ", Style::default().fg(theme.dim)),
         Span::styled("[g]", Style::default().fg(theme.success)),
-        Span::styled(" graph win · ", Style::default().fg(theme.dim)),
+        Span::styled(" graph · ", Style::default().fg(theme.dim)),
         Span::styled("[s]", Style::default().fg(theme.accent)),
-        Span::styled(" settings · ", Style::default().fg(theme.dim)),
-        Span::styled("[c]", Style::default().fg(theme.border_accent)),
-        Span::styled(" custom · ", Style::default().fg(theme.dim)),
+        Span::styled(" prefs · ", Style::default().fg(theme.dim)),
+        Span::styled("[c/e]", Style::default().fg(theme.border_accent)),
+        Span::styled(" endpoint/edit · ", Style::default().fg(theme.dim)),
         Span::styled("[a]", Style::default().fg(theme.success)),
         Span::styled(" add · ", Style::default().fg(theme.dim)),
         Span::styled("[r/R]", Style::default().fg(theme.border_accent)),
-        Span::styled(" refresh · ", Style::default().fg(theme.dim)),
+        Span::styled(" sync · ", Style::default().fg(theme.dim)),
         Span::styled("[q]", Style::default().fg(theme.error)),
         Span::styled(
-            format!(" quit   {status_notice}"),
+            format!(" quit  {status_notice}"),
             Style::default().fg(theme.dim),
         ),
     ]);
@@ -511,9 +521,11 @@ pub fn draw_omp_dashboard(
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .padding(vlayout.frame_pad)
         .border_style(Style::default().fg(theme.border));
 
-    f.render_widget(Paragraph::new(visible).block(block), area);
+    f.render_widget(Paragraph::new(visible).block(block), vp);
 }
 
 fn append_cards_grid(
@@ -549,7 +561,7 @@ fn append_cards_grid(
     for chunk in cards_to_draw.chunks(cols) {
         let rendered_cols: Vec<Vec<Line<'static>>> = chunk
             .iter()
-            .map(|card| render_single_card(card, col_width, theme))
+            .map(|card| render_single_card(card, col_width, settings, theme))
             .collect();
         let max_h = rendered_cols.iter().map(Vec::len).max().unwrap_or(0);
 
@@ -596,6 +608,7 @@ fn append_cards_grid(
 fn render_single_card(
     card: &ProviderCard,
     width: usize,
+    settings: &UiSettings,
     theme: &ResolvedTheme,
 ) -> Vec<Line<'static>> {
     let mut lines: Vec<Line<'static>> = Vec::new();
@@ -652,27 +665,23 @@ fn render_single_card(
                 reset_str.chars().count() + 1
             };
             let avail_for_bar = width
-                .saturating_sub(lbl_padded.chars().count() + 5 + reset_w)
-                .clamp(8, 22);
-            let filled = (used_frac.clamp(0.0, 1.0) * avail_for_bar as f64).round() as usize;
-            let empty = avail_for_bar.saturating_sub(filled);
+                .saturating_sub(lbl_padded.chars().count() + 6 + reset_w)
+                .clamp(8, 20);
             let bar_color = row.status.color(theme);
 
-            let mut spans = vec![
-                Span::styled(lbl_padded, Style::default().fg(theme.muted)),
-                Span::styled(
-                    theme.bar_fill.repeat(filled),
-                    Style::default().fg(bar_color),
-                ),
-                Span::styled(
-                    theme.bar_empty.repeat(empty),
-                    Style::default().fg(theme.border_muted),
-                ),
-                Span::styled(
-                    format!("{rem_pct:>4.0}%"),
-                    Style::default().fg(bar_color).add_modifier(Modifier::BOLD),
-                ),
-            ];
+            let mut spans = vec![Span::styled(lbl_padded, Style::default().fg(theme.muted))];
+            spans.extend(render_meter_spans(
+                (1.0 - used_frac).clamp(0.0, 1.0),
+                used_frac.clamp(0.0, 1.0),
+                avail_for_bar,
+                &settings.meter_style,
+                theme,
+                false,
+            ));
+            spans.push(Span::styled(
+                format!(" {rem_pct:>3.0}%"),
+                Style::default().fg(bar_color).add_modifier(Modifier::BOLD),
+            ));
             if !reset_str.is_empty() {
                 spans.push(Span::styled(
                     format!(" {reset_str}"),
@@ -979,12 +988,6 @@ fn append_detail_report_lines(
 
         for q in &snap.quotas {
             let rem = q.remaining_percent.unwrap_or(0.0);
-            let filled = ((rem.clamp(0.0, 100.0) / 100.0) * 16.0).round() as usize;
-            let bar = format!(
-                "{}{}",
-                theme.bar_fill.repeat(filled),
-                theme.bar_empty.repeat(16usize.saturating_sub(filled))
-            );
             let c = if rem <= 0.0 {
                 theme.error
             } else if rem <= 15.0 {
@@ -997,15 +1000,24 @@ fn append_detail_report_lines(
                 .as_deref()
                 .map(|r| format!(" · resets {}", format_reset_pref(r, settings, now_secs)))
                 .unwrap_or_default();
-            out.push(Line::from(vec![
-                Span::styled(
-                    format!("    {:<22} ", q.name),
-                    Style::default().fg(theme.muted),
-                ),
-                Span::styled(bar, Style::default().fg(c)),
-                Span::styled(format!(" {:>5.1}% left", rem), Style::default().fg(c)),
-                Span::styled(rst, Style::default().fg(theme.dim)),
-            ]));
+            let mut q_spans = vec![Span::styled(
+                format!("    {:<22} ", q.name),
+                Style::default().fg(theme.muted),
+            )];
+            q_spans.extend(render_meter_spans(
+                (rem / 100.0).clamp(0.0, 1.0),
+                ((100.0 - rem) / 100.0).clamp(0.0, 1.0),
+                14,
+                &settings.meter_style,
+                theme,
+                false,
+            ));
+            q_spans.push(Span::styled(
+                format!(" {:>5.1}% left", rem),
+                Style::default().fg(c),
+            ));
+            q_spans.push(Span::styled(rst, Style::default().fg(theme.dim)));
+            out.push(Line::from(q_spans));
         }
 
         for b in &snap.balances {
@@ -1060,19 +1072,19 @@ fn append_detail_report_lines(
 pub const PREFS_TABS: &[(&str, &str)] = &[
     (
         "Appearance",
-        "Theme palette, custom accent hue, symbol glyphs, and color-blind mode.",
+        "Theme palette, usage meter format, custom accent hue, and symbol glyphs.",
     ),
     (
         "Display",
-        "Default dashboard/table view, short-form 1.25M numbers, and reset timers.",
+        "Viewport & frame padding, default view, short-form 1.25M numbers, and timers.",
     ),
     (
         "Daemon & Graph",
         "Auto-refresh cadence, background time-series daemon, and graph window.",
     ),
     (
-        "Providers",
-        "Quick Poe plan total points (e.g. 1.25M) & reset day overrides.",
+        "Providers & API",
+        "Fine-grained TUI/API return controls + Poe 1.25M & reset-day overrides.",
     ),
 ];
 
@@ -1085,6 +1097,8 @@ pub enum PrefsControl {
         prior_theme: String,
         prior_accent: String,
         prior_symbols: String,
+        prior_meter: String,
+        prior_padding: String,
     },
     Editor {
         setting_id: &'static str,
@@ -1176,6 +1190,14 @@ impl PrefsModalState {
                 value: settings.accent_color.clone(),
             },
             PrefsItem {
+                id: "theme.meter_style",
+                tab: 0,
+                label: "Usage Meter Format",
+                description:
+                    "Segmented pills, Braille sub-pixel, RGB gradient, slider needle, arc ring, or classic bar (`[m]`).",
+                value: settings.meter_style.clone(),
+            },
+            PrefsItem {
                 id: "theme.symbols",
                 tab: 0,
                 label: "Symbol Preset",
@@ -1193,6 +1215,14 @@ impl PrefsModalState {
                     "off"
                 }
                 .to_string(),
+            },
+            PrefsItem {
+                id: "display.frame_padding",
+                tab: 1,
+                label: "Viewport & Frame Padding",
+                description:
+                    "Fine-tune outer terminal breathing margin and rounded inner frame padding.",
+                value: settings.frame_padding.clone(),
             },
             PrefsItem {
                 id: "display.default_view",
@@ -1285,6 +1315,56 @@ impl PrefsModalState {
                     self.poe_reset_day.clone()
                 },
             },
+            PrefsItem {
+                id: "api.quotas",
+                tab: 3,
+                label: "Return Quota Windows (/api/usage)",
+                description: "Include rate-limit & subscription quota windows in HTTP API JSON.",
+                value: if settings.api_include_quotas {
+                    "included"
+                } else {
+                    "omitted"
+                }
+                .to_string(),
+            },
+            PrefsItem {
+                id: "api.balances",
+                tab: 3,
+                label: "Return Balances & Spend (/api/usage)",
+                description:
+                    "Include prepaid credits, points, and spend balances in HTTP API JSON.",
+                value: if settings.api_include_balances {
+                    "included"
+                } else {
+                    "omitted"
+                }
+                .to_string(),
+            },
+            PrefsItem {
+                id: "api.tokens",
+                tab: 3,
+                label: "Return Token & Request Counts",
+                description: "Include input/output token and request counters in HTTP API JSON.",
+                value: if settings.api_include_tokens {
+                    "included"
+                } else {
+                    "omitted"
+                }
+                .to_string(),
+            },
+            PrefsItem {
+                id: "api.details",
+                tab: 3,
+                label: "Return Provider/Custom Details JSON",
+                description:
+                    "Include `details` payload in `/api/usage` (custom `/api/custom/{id}` always works).",
+                value: if settings.api_include_details {
+                    "included"
+                } else {
+                    "omitted"
+                }
+                .to_string(),
+            },
         ];
 
         if !self.search_query.trim().is_empty() {
@@ -1326,6 +1406,8 @@ impl PrefsModalState {
                     prior_theme: settings.theme_preset.clone(),
                     prior_accent: settings.accent_color.clone(),
                     prior_symbols: settings.symbol_preset.clone(),
+                    prior_meter: settings.meter_style.clone(),
+                    prior_padding: settings.frame_padding.clone(),
                 };
             }
             "theme.accent" => {
@@ -1344,6 +1426,8 @@ impl PrefsModalState {
                     prior_theme: settings.theme_preset.clone(),
                     prior_accent: settings.accent_color.clone(),
                     prior_symbols: settings.symbol_preset.clone(),
+                    prior_meter: settings.meter_style.clone(),
+                    prior_padding: settings.frame_padding.clone(),
                 };
             }
             "theme.accent_hex" => {
@@ -1368,11 +1452,57 @@ impl PrefsModalState {
                     prior_theme: settings.theme_preset.clone(),
                     prior_accent: settings.accent_color.clone(),
                     prior_symbols: settings.symbol_preset.clone(),
+                    prior_meter: settings.meter_style.clone(),
+                    prior_padding: settings.frame_padding.clone(),
+                };
+            }
+            "theme.meter_style" => {
+                let opts: Vec<(String, String)> = METER_STYLE_OPTIONS
+                    .iter()
+                    .map(|(k, d)| (k.to_string(), d.to_string()))
+                    .collect();
+                let cursor = opts
+                    .iter()
+                    .position(|(k, _)| k == &settings.meter_style)
+                    .unwrap_or(0);
+                self.control = PrefsControl::Menu {
+                    setting_id: "theme.meter_style",
+                    options: opts,
+                    cursor,
+                    prior_theme: settings.theme_preset.clone(),
+                    prior_accent: settings.accent_color.clone(),
+                    prior_symbols: settings.symbol_preset.clone(),
+                    prior_meter: settings.meter_style.clone(),
+                    prior_padding: settings.frame_padding.clone(),
+                };
+            }
+            "display.frame_padding" => {
+                let opts: Vec<(String, String)> = PADDING_OPTIONS
+                    .iter()
+                    .map(|(k, d)| (k.to_string(), d.to_string()))
+                    .collect();
+                let cursor = opts
+                    .iter()
+                    .position(|(k, _)| k == &settings.frame_padding)
+                    .unwrap_or(1);
+                self.control = PrefsControl::Menu {
+                    setting_id: "display.frame_padding",
+                    options: opts,
+                    cursor,
+                    prior_theme: settings.theme_preset.clone(),
+                    prior_accent: settings.accent_color.clone(),
+                    prior_symbols: settings.symbol_preset.clone(),
+                    prior_meter: settings.meter_style.clone(),
+                    prior_padding: settings.frame_padding.clone(),
                 };
             }
             "theme.color_blind" => {
                 settings.color_blind_mode = !settings.color_blind_mode;
             }
+            "api.quotas" => settings.api_include_quotas = !settings.api_include_quotas,
+            "api.balances" => settings.api_include_balances = !settings.api_include_balances,
+            "api.tokens" => settings.api_include_tokens = !settings.api_include_tokens,
+            "api.details" => settings.api_include_details = !settings.api_include_details,
             "display.default_view" => {
                 settings.default_view = if settings.default_view == "dashboard" {
                     "classic".to_string()
@@ -1450,6 +1580,8 @@ impl PrefsModalState {
                     "theme.preset" => settings.theme_preset = key.clone(),
                     "theme.accent" => settings.accent_color = key.clone(),
                     "theme.symbols" => settings.symbol_preset = key.clone(),
+                    "theme.meter_style" => settings.meter_style = key.clone(),
+                    "display.frame_padding" => settings.frame_padding = key.clone(),
                     _ => {}
                 }
             }
@@ -1461,12 +1593,16 @@ impl PrefsModalState {
             prior_theme,
             prior_accent,
             prior_symbols,
+            prior_meter,
+            prior_padding,
             ..
         } = &self.control
         {
             settings.theme_preset = prior_theme.clone();
             settings.accent_color = prior_accent.clone();
             settings.symbol_preset = prior_symbols.clone();
+            settings.meter_style = prior_meter.clone();
+            settings.frame_padding = prior_padding.clone();
         }
     }
 
@@ -1685,7 +1821,6 @@ pub fn draw_prefs_modal(
 
     // Live theme + compact number + sparkline preview footer (`omp.prefs.preview.status`)
     lines.push(Line::raw(""));
-    let preview_bar = format!("{}{}", theme.bar_fill.repeat(10), theme.bar_empty.repeat(4));
     let sample_pts = if settings.compact_numbers {
         "1M / 1.25M pts"
     } else {
@@ -1696,7 +1831,7 @@ pub fn draw_prefs_modal(
     } else {
         "▁▂▃▄▅▆▇█"
     };
-    lines.push(Line::from(vec![
+    let mut prev_spans = vec![
         Span::styled("  Preview: ", Style::default().fg(theme.dim)),
         Span::styled(
             format!("{} OK  ", theme.dot),
@@ -1710,10 +1845,24 @@ pub fn draw_prefs_modal(
             format!("{} Exh   ", theme.dot),
             Style::default().fg(theme.error),
         ),
-        Span::styled(preview_bar, Style::default().fg(theme.success)),
-        Span::styled(format!("  {sample_pts}  "), Style::default().fg(theme.text)),
-        Span::styled(spark_preview, Style::default().fg(theme.accent)),
-    ]));
+    ];
+    prev_spans.extend(render_meter_spans(
+        0.72,
+        0.28,
+        12,
+        &settings.meter_style,
+        theme,
+        false,
+    ));
+    prev_spans.push(Span::styled(
+        format!("  {sample_pts}  "),
+        Style::default().fg(theme.text),
+    ));
+    prev_spans.push(Span::styled(
+        spark_preview,
+        Style::default().fg(theme.accent),
+    ));
+    lines.push(Line::from(prev_spans));
 
     if let Some(note) = &prefs.notice {
         lines.push(Line::from(Span::styled(
@@ -1727,6 +1876,7 @@ pub fn draw_prefs_modal(
         Style::default().fg(theme.border_accent),
     )));
 
+    let vlayout = resolve_viewport_layout(settings, f.area());
     let block = Block::default()
         .title(Span::styled(
             " Preferences (omp interactive config) ",
@@ -1735,6 +1885,8 @@ pub fn draw_prefs_modal(
                 .add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .padding(vlayout.modal_pad)
         .border_style(Style::default().fg(theme.border));
 
     f.render_widget(

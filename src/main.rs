@@ -41,7 +41,7 @@ use crate::models::{
     AccountSummary, AggregatedUsageResponse, ProviderInfo, ProviderKind, QueryStatus, UsageSnapshot,
 };
 use crate::providers::{fetch_account_usage, now_rfc3339, now_unix_secs, unix_to_rfc3339};
-use crate::ui_config::load_ui_settings;
+use crate::ui_config::{apply_api_return_preferences, load_ui_settings};
 
 struct AppState {
     config_path: PathBuf,
@@ -744,7 +744,14 @@ async fn query_all_usage(
     }
     results.sort_by_key(|(idx, _)| *idx);
 
-    let snapshots: Vec<UsageSnapshot> = results.into_iter().map(|(_, s)| s).collect();
+    let live_ui = load_ui_settings(&state.config_path);
+    let snapshots: Vec<UsageSnapshot> = results
+        .into_iter()
+        .map(|(_, mut s)| {
+            apply_api_return_preferences(&mut s, &live_ui);
+            s
+        })
+        .collect();
     let ok_count = snapshots
         .iter()
         .filter(|s| matches!(s.status, QueryStatus::Ok))
@@ -773,9 +780,10 @@ async fn query_single_usage(
     }
     .ok_or_else(|| err_response(StatusCode::NOT_FOUND, format!("account `{id}` not found")))?;
 
-    Ok(Json(
-        fetch_or_cached(&state, &account, params.refresh).await,
-    ))
+    let mut snap = fetch_or_cached(&state, &account, params.refresh).await;
+    let live_ui = load_ui_settings(&state.config_path);
+    apply_api_return_preferences(&mut snap, &live_ui);
+    Ok(Json(snap))
 }
 
 async fn fetch_or_cached(

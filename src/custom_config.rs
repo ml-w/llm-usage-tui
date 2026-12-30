@@ -715,8 +715,22 @@ pub fn run_interactive_cli_builder(accounts_config_path: &Path) -> Result<(), St
         accounts_config_path.display()
     );
 
+    let url = loop {
+        let val = prompt_line(
+            "1. Endpoint URL (http:// or https://)",
+            Some("https://api.together.xyz/v1/usage"),
+        )?;
+        if val.starts_with("https://") || val.starts_with("http://") {
+            break val;
+        }
+        println!("     URL must begin with `https://` or `http://`.");
+    };
+
+    let (auto_id, auto_label) = crate::models::derive_slug_and_label_from_url(&url)
+        .unwrap_or_else(|| ("custom-endpoint".to_string(), "Custom Endpoint".to_string()));
+
     let id = loop {
-        let val = prompt_line("1. Endpoint ID (e.g. lab-gateway)", Some("custom-llm"))?;
+        let val = prompt_line("2. Endpoint ID (auto-suggested from URL)", Some(&auto_id))?;
         if !val.is_empty()
             && val
                 .chars()
@@ -727,18 +741,7 @@ pub fn run_interactive_cli_builder(accounts_config_path: &Path) -> Result<(), St
         println!("     Please use only letters, digits, `-`, or `_`.");
     };
 
-    let label = prompt_line("2. Display Label", Some(&id))?;
-
-    let url = loop {
-        let val = prompt_line(
-            "3. Endpoint URL (http:// or https://)",
-            Some("https://api.example.com/v1/usage"),
-        )?;
-        if val.starts_with("https://") || val.starts_with("http://") {
-            break val;
-        }
-        println!("     URL must begin with `https://` or `http://`.");
-    };
+    let label = prompt_line("3. Provider Display Label", Some(&auto_label))?;
 
     let method = loop {
         let val = prompt_line("4. HTTP Method (GET or POST)", Some("GET"))?.to_ascii_uppercase();

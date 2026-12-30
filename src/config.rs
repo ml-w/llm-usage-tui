@@ -43,10 +43,17 @@ pub struct AccountConfig {
 
 impl AccountConfig {
     pub fn effective_label(&self) -> String {
-        if self.label.trim().is_empty() {
-            self.id.clone()
+        if !self.label.trim().is_empty() {
+            return self.label.clone();
+        }
+        let default_lbl = self.provider.default_account_label();
+        let slug = self.provider.default_id_slug();
+        if self.id.eq_ignore_ascii_case(slug)
+            || self.id.eq_ignore_ascii_case(self.provider.as_str())
+        {
+            default_lbl.to_string()
         } else {
-            self.label.clone()
+            format!("{default_lbl} ({})", self.id)
         }
     }
 

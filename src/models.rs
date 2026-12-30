@@ -48,6 +48,44 @@ impl ProviderKind {
         }
     }
 
+    pub fn default_id_slug(&self) -> &'static str {
+        match self {
+            Self::Antigravity => "antigravity",
+            Self::Gemini => "gemini",
+            Self::Openai => "openai",
+            Self::Codex => "codex",
+            Self::Anthropic => "anthropic",
+            Self::ClaudeOauth => "claude",
+            Self::Openrouter => "openrouter",
+            Self::Deepseek => "deepseek",
+            Self::Xai => "xai",
+            Self::Moonshot => "moonshot",
+            Self::Siliconflow => "siliconflow",
+            Self::GithubCopilot => "github-copilot",
+            Self::Poe => "poe",
+            Self::Custom => "custom-endpoint",
+        }
+    }
+
+    pub fn default_account_label(&self) -> &'static str {
+        match self {
+            Self::Antigravity => "Antigravity",
+            Self::Gemini => "Gemini CLI",
+            Self::Openai => "OpenAI Admin",
+            Self::Codex => "OpenAI Codex",
+            Self::Anthropic => "Anthropic Admin",
+            Self::ClaudeOauth => "Claude",
+            Self::Openrouter => "OpenRouter",
+            Self::Deepseek => "DeepSeek",
+            Self::Xai => "xAI Grok",
+            Self::Moonshot => "Moonshot / Kimi",
+            Self::Siliconflow => "SiliconFlow",
+            Self::GithubCopilot => "GitHub Copilot",
+            Self::Poe => "Poe",
+            Self::Custom => "Custom Endpoint",
+        }
+    }
+
     #[cfg_attr(not(feature = "tui"), allow(dead_code))]
     pub fn display_name(&self) -> &'static str {
         match self {
@@ -408,4 +446,91 @@ pub struct AggregatedUsageResponse {
     pub ok_count: usize,
     pub error_count: usize,
     pub accounts: Vec<UsageSnapshot>,
+}
+
+/// Suggests a unique `(account_id, display_label)` pair pre-populated for a given provider.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn suggest_unique_id_and_label(
+    provider: ProviderKind,
+    existing_ids: &[String],
+) -> (String, String) {
+    let base_id = provider.default_id_slug();
+    let base_lbl = provider.default_account_label();
+    if !existing_ids.iter().any(|x| x.eq_ignore_ascii_case(base_id)) {
+        return (base_id.to_string(), base_lbl.to_string());
+    }
+    for idx in 2..=99 {
+        let cand_id = format!("{base_id}-{idx}");
+        if !existing_ids
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(&cand_id))
+        {
+            return (cand_id, format!("{base_lbl} {idx}"));
+        }
+    }
+    (format!("{base_id}-new"), format!("{base_lbl} New"))
+}
+
+/// Derives a clean `(endpoint_id, display_label)` from a user-entered URL hostname.
+pub fn derive_slug_and_label_from_url(url: &str) -> Option<(String, String)> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))?;
+    let host_port = rest.split(['/', '?', '#']).next()?;
+    let host = host_port.split(':').next()?.trim().to_ascii_lowercase();
+    if host.is_empty()
+        || host == "localhost"
+        || host.chars().all(|c| c.is_ascii_digit() || c == '.')
+    {
+        return None;
+    }
+
+    let generic_prefixes = ["api", "www", "gateway", "llm", "proxy", "usage", "v1"];
+    let generic_tlds = [
+        "com", "ai", "io", "org", "net", "xyz", "dev", "app", "cloud", "co", "hk", "edu", "cn",
+    ];
+    let parts: Vec<&str> = host
+        .split('.')
+        .filter(|seg| !seg.is_empty() && *seg != "example")
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let meaningful: Vec<&str> = parts
+        .iter()
+        .copied()
+        .filter(|seg| !generic_prefixes.contains(seg) && !generic_tlds.contains(seg))
+        .collect();
+    let chosen = if !meaningful.is_empty() {
+        meaningful
+    } else {
+        vec![parts[0]]
+    };
+
+    let slug: String = chosen
+        .join("-")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string();
+    if slug.len() < 2 {
+        return None;
+    }
+
+    let label = slug
+        .split('-')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let mut chars = w.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    Some((slug, label))
 }

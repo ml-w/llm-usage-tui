@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -12,7 +12,9 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Wrap,
+};
 use ratatui::{Frame, Terminal};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -32,10 +34,18 @@ use crate::history::{
     append_snapshots_to_history, daemon_state_file_for, history_file_for, load_history_samples,
     read_active_daemon, DaemonHeartbeat, HistoryApiResponse, UsageSample,
 };
-use crate::models::{format_duration_secs, ProviderKind, QueryStatus, UsageSnapshot};
+use crate::models::{
+    derive_slug_and_label_from_url, format_duration_secs, suggest_unique_id_and_label,
+    ProviderKind, QueryStatus, UsageSnapshot,
+};
+use crate::providers::custom::{
+    build_effective_spec, flatten_json_paths, probe_custom_endpoint, shape_returned_json,
+};
 use crate::providers::{fetch_account_usage, now_rfc3339, now_unix_secs};
-use crate::ui_config::tui_theme::ResolvedTheme;
-use crate::ui_config::{load_ui_settings, save_ui_settings, UiSettings};
+use crate::ui_config::tui_theme::{
+    render_meter_spans, resolve_viewport_layout, ResolvedTheme, ViewportLayout,
+};
+use crate::ui_config::{cycle_meter_style_name, load_ui_settings, save_ui_settings, UiSettings};
 
 const ALL_PROVIDERS: &[ProviderKind] = &[
     ProviderKind::Antigravity,
@@ -55,6 +65,17 @@ const ALL_PROVIDERS: &[ProviderKind] = &[
 ];
 
 const HTTP_METHODS: &[&str] = &["GET", "POST"];
+const STUDIO_TABS: &[&str] = &[
+    "1. Connection & Auth",
+    "2. Metric Paths",
+    "3. Return JSON Picker",
+];
+const RETURN_MODES: &[(&str, &str)] = &[
+    ("picked_fields", "Selected Fields (Interactive Checklist)"),
+    ("subtree_root", "Subtree Root (`response_root` dot-path)"),
+    ("template", "Typed JSON Template (`response_template`)"),
+    ("full_json", "Full Sanitized Upstream JSON"),
+];
 
 #[derive(Clone)]
 pub enum TuiSource {
@@ -85,6 +106,13 @@ impl TuiSource {
             } => local_settings_anchor.as_path(),
         }
     }
+
+    fn base_dir(&self) -> Option<PathBuf> {
+        self.settings_anchor()
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+    }
 }
 
 struct LoadedPayload {
@@ -98,34 +126,83 @@ struct LoadedPayload {
 enum BgMessage {
     SnapshotsLoaded(Result<LoadedPayload, String>),
     AccountMutated(Result<String, String>),
+    CustomProbed(Result<(Value, u128), String>),
 }
 
 #[derive(Default)]
 struct AddAccountForm {
     active_field: usize,
     id: String,
+    id_touched: bool,
     provider_idx: usize,
     label: String,
+    label_touched: bool,
     auth_key: String,
     auth_value: String,
     cache_ttl: String,
+    existing_ids: Vec<String>,
+    is_editing: bool,
     error: Option<String>,
 }
 
 impl AddAccountForm {
-    fn new() -> Self {
+    fn new_prepopulated(
+        existing_ids: Vec<String>,
+        preferred_provider: Option<ProviderKind>,
+    ) -> Self {
+        let provider_idx = preferred_provider
+            .and_then(|p| ALL_PROVIDERS.iter().position(|x| *x == p))
+            .unwrap_or(0);
         let mut form = Self {
-            active_field: 0,
+            active_field: 1,
             id: String::new(),
-            provider_idx: 0,
+            id_touched: false,
+            provider_idx,
             label: String::new(),
+            label_touched: false,
             auth_key: String::new(),
             auth_value: String::new(),
             cache_ttl: "120".to_string(),
+            existing_ids,
+            is_editing: false,
             error: None,
         };
         form.apply_provider_defaults();
         form
+    }
+
+    fn from_existing_account(acc: &AccountConfig, existing_ids: Vec<String>) -> Self {
+        let provider_idx = ALL_PROVIDERS
+            .iter()
+            .position(|x| *x == acc.provider)
+            .unwrap_or(0);
+        let (auth_key, auth_value) = acc
+            .auth
+            .iter()
+            .next()
+            .map(|(k, v)| {
+                let s = v
+                    .as_str()
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| v.to_string());
+                (k.clone(), s)
+            })
+            .unwrap_or_else(|| ("api_key".to_string(), String::new()));
+
+        Self {
+            active_field: 2,
+            id: acc.id.clone(),
+            id_touched: true,
+            provider_idx,
+            label: acc.effective_label(),
+            label_touched: true,
+            auth_key,
+            auth_value,
+            cache_ttl: acc.cache_ttl_secs.to_string(),
+            existing_ids,
+            is_editing: true,
+            error: None,
+        }
     }
 
     fn provider(&self) -> ProviderKind {
@@ -146,17 +223,31 @@ impl AddAccountForm {
             ProviderKind::Moonshot => ("api_key", "env:MOONSHOT_API_KEY"),
             ProviderKind::Siliconflow => ("api_key", "env:SILICONFLOW_API_KEY"),
             ProviderKind::GithubCopilot => ("mode", "omp"),
-            ProviderKind::Poe => ("api_key", "env:POE_API_KEY"),
-            ProviderKind::Custom => ("config_file", "endpoints/custom.conf"),
+            ProviderKind::Poe => ("api_key", ".config:POE_API_KEY"),
+            ProviderKind::Custom => ("config_file", "endpoints/custom-endpoint.conf"),
         };
         self.auth_key = key.to_string();
         self.auth_value = val.to_string();
+
+        let (sug_id, sug_lbl) = suggest_unique_id_and_label(self.provider(), &self.existing_ids);
+        if !self.id_touched {
+            self.id = sug_id;
+        }
+        if !self.label_touched {
+            self.label = sug_lbl;
+        }
     }
 
     fn active_buf_mut(&mut self) -> Option<&mut String> {
         match self.active_field {
-            0 => Some(&mut self.id),
-            2 => Some(&mut self.label),
+            0 => {
+                self.id_touched = true;
+                Some(&mut self.id)
+            }
+            2 => {
+                self.label_touched = true;
+                Some(&mut self.label)
+            }
             3 => Some(&mut self.auth_key),
             4 => Some(&mut self.auth_value),
             5 => Some(&mut self.cache_ttl),
@@ -180,10 +271,15 @@ impl AddAccountForm {
         if !k.is_empty() && !v.is_empty() {
             auth.insert(k.to_string(), Value::String(v.to_string()));
         }
+        let label = if self.label.trim().is_empty() {
+            self.provider().default_account_label().to_string()
+        } else {
+            self.label.trim().to_string()
+        };
         Ok(UpsertAccountRequest {
             id,
             provider: self.provider(),
-            label: self.label.trim().to_string(),
+            label,
             enabled: true,
             cache_ttl_secs: ttl,
             auth,
@@ -191,24 +287,61 @@ impl AddAccountForm {
     }
 }
 
-/// Interactive TUI builder for plain-text Custom Endpoints + `.config` Bearer + Returned JSON shape.
+#[derive(Clone)]
+struct JsonFieldChoice {
+    enabled: bool,
+    alias: String,
+    path: String,
+    sample: String,
+}
+
+enum PickerInlineEdit {
+    None,
+    RenameAlias { idx: usize, buf: String },
+    AddCustomField { buf: String },
+}
+
+/// 3-Tab Interactive Custom Endpoint Studio (`1. Connection & Auth`, `2. Metric Paths`,
+/// `3. Return JSON Picker`) with automatic URL-based ID/Label pre-population, live HTTP probe
+/// (`Ctrl+T`), and fine-grained TUI selection of returned JSON fields.
 struct CustomEndpointForm {
+    studio_tab: usize,
     active_field: usize,
     id: String,
+    id_touched: bool,
     label: String,
+    label_touched: bool,
     url: String,
     method_idx: usize,
+    custom_header: String,
     endpoint_file: String,
     endpoint_file_touched: bool,
     credential_file: String,
     credential_key: String,
     credential_key_touched: bool,
     bearer_token: String,
-    remaining_path: String,
-    quota_pct_path: String,
-    return_json_spec: String,
-    currency: String,
     cache_ttl: String,
+    plan_path: String,
+    remaining_path: String,
+    used_path: String,
+    total_path: String,
+    currency: String,
+    quota_name: String,
+    quota_pct_path: String,
+    quota_reset_path: String,
+    input_tokens_path: String,
+    output_tokens_path: String,
+    requests_path: String,
+    return_mode_idx: usize,
+    field_choices: Vec<JsonFieldChoice>,
+    picker_cursor: usize,
+    picker_edit: PickerInlineEdit,
+    response_root: String,
+    response_template: String,
+    probed_json: Option<Value>,
+    probe_status: Option<String>,
+    probing: bool,
+    existing_ids: Vec<String>,
     error: Option<String>,
 }
 
@@ -220,27 +353,212 @@ struct CustomEndpointSubmission {
 }
 
 impl CustomEndpointForm {
-    const FIELD_COUNT: usize = 13;
-
-    fn new() -> Self {
+    fn new_prepopulated(existing_ids: Vec<String>) -> Self {
+        let (sug_id, sug_lbl) = suggest_unique_id_and_label(ProviderKind::Custom, &existing_ids);
+        let cred_key = default_credential_key_for_id(&sug_id);
+        let ep_file = format!("endpoints/{sug_id}.conf");
+        let default_scheme = concat!("https", "://");
         Self {
-            active_field: 0,
-            id: String::new(),
-            label: String::new(),
-            url: "https://".to_string(),
+            studio_tab: 0,
+            active_field: 1,
+            id: sug_id,
+            id_touched: false,
+            label: sug_lbl,
+            label_touched: false,
+            url: default_scheme.to_string(),
             method_idx: 0,
-            endpoint_file: "endpoints/custom.conf".to_string(),
+            custom_header: String::new(),
+            endpoint_file: ep_file,
             endpoint_file_touched: false,
             credential_file: ".config".to_string(),
-            credential_key: "BEARER_TOKEN".to_string(),
+            credential_key: cred_key,
             credential_key_touched: false,
             bearer_token: String::new(),
-            remaining_path: String::new(),
-            quota_pct_path: String::new(),
-            return_json_spec: String::new(),
-            currency: "USD".to_string(),
             cache_ttl: "120".to_string(),
+            plan_path: String::new(),
+            remaining_path: String::new(),
+            used_path: String::new(),
+            total_path: String::new(),
+            currency: "USD".to_string(),
+            quota_name: String::new(),
+            quota_pct_path: String::new(),
+            quota_reset_path: String::new(),
+            input_tokens_path: String::new(),
+            output_tokens_path: String::new(),
+            requests_path: String::new(),
+            return_mode_idx: 0,
+            field_choices: default_seed_field_choices(),
+            picker_cursor: 0,
+            picker_edit: PickerInlineEdit::None,
+            response_root: "data".to_string(),
+            response_template:
+                r#"{"endpoint":"{id}","plan":"${data.plan}","remaining":"${data.remaining_credits}"}"#
+                    .to_string(),
+            probed_json: None,
+            probe_status: None,
+            probing: false,
+            existing_ids,
             error: None,
+        }
+    }
+
+    fn from_existing_custom(
+        acc: &AccountConfig,
+        latest_details: Option<&Value>,
+        existing_ids: Vec<String>,
+    ) -> Self {
+        let spec = build_effective_spec(acc)
+            .map(|(s, _)| s)
+            .unwrap_or_else(|_| CustomEndpointSpec {
+                id: acc.id.clone(),
+                label: acc.effective_label(),
+                ..CustomEndpointSpec::new_defaults()
+            });
+        let ep_file = acc
+            .auth_raw_str("config_file")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| format!("endpoints/{}.conf", acc.id));
+        let method_idx = if spec.method.eq_ignore_ascii_case("POST") {
+            1
+        } else {
+            0
+        };
+        let custom_header = spec
+            .headers
+            .iter()
+            .next()
+            .map(|(k, v)| format!("{k}: {v}"))
+            .unwrap_or_default();
+
+        let mut return_mode_idx = 3;
+        let mut field_choices = Vec::new();
+
+        if spec
+            .response_template
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return_mode_idx = 2;
+        } else if spec
+            .response_fields
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || !spec.json_projections.is_empty()
+        {
+            return_mode_idx = 0;
+            if let Some(rf) = spec.response_fields.as_deref() {
+                for item in rf.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    let (alias, path) = if let Some((a, p)) = item.split_once(':') {
+                        (a.trim().to_string(), p.trim().to_string())
+                    } else {
+                        let leaf = item.rsplit('.').next().unwrap_or(item).to_string();
+                        (leaf, item.to_string())
+                    };
+                    field_choices.push(JsonFieldChoice {
+                        enabled: true,
+                        alias,
+                        path,
+                        sample: "(configured)".to_string(),
+                    });
+                }
+            }
+            for (alias, path) in &spec.json_projections {
+                field_choices.push(JsonFieldChoice {
+                    enabled: true,
+                    alias: alias.clone(),
+                    path: path.clone(),
+                    sample: "(configured)".to_string(),
+                });
+            }
+        } else if spec
+            .response_root
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return_mode_idx = 1;
+        }
+
+        if let Some(det) = latest_details {
+            for (path, sample) in flatten_json_paths(det) {
+                if let Some(existing) = field_choices
+                    .iter_mut()
+                    .find(|c| c.path == path || c.alias == path)
+                {
+                    existing.sample = sample;
+                } else {
+                    let alias = path.rsplit('.').next().unwrap_or(&path).to_string();
+                    field_choices.push(JsonFieldChoice {
+                        enabled: return_mode_idx != 0,
+                        alias,
+                        path,
+                        sample,
+                    });
+                }
+            }
+        }
+        if field_choices.is_empty() {
+            field_choices = default_seed_field_choices();
+        }
+
+        let probe_status = latest_details.map(|_| {
+            "Loaded fields from latest snapshot (press Ctrl+T to live-probe upstream)".to_string()
+        });
+
+        Self {
+            studio_tab: 0,
+            active_field: 0,
+            id: acc.id.clone(),
+            id_touched: true,
+            label: if !spec.label.trim().is_empty() {
+                spec.label.clone()
+            } else {
+                acc.effective_label()
+            },
+            label_touched: true,
+            url: spec.url.clone(),
+            method_idx,
+            custom_header,
+            endpoint_file: ep_file,
+            endpoint_file_touched: true,
+            credential_file: spec.credential_file.clone(),
+            credential_key: spec.credential_key.clone(),
+            credential_key_touched: true,
+            bearer_token: String::new(),
+            cache_ttl: spec.cache_ttl_secs.to_string(),
+            plan_path: spec.plan_path.unwrap_or_default(),
+            remaining_path: spec.remaining_path.unwrap_or_default(),
+            used_path: spec.used_path.unwrap_or_default(),
+            total_path: spec.total_path.unwrap_or_default(),
+            currency: spec.currency,
+            quota_name: spec.quota_name.unwrap_or_default(),
+            quota_pct_path: spec.quota_remaining_percent_path.unwrap_or_default(),
+            quota_reset_path: spec.quota_resets_at_path.unwrap_or_default(),
+            input_tokens_path: spec.input_tokens_path.unwrap_or_default(),
+            output_tokens_path: spec.output_tokens_path.unwrap_or_default(),
+            requests_path: spec.requests_path.unwrap_or_default(),
+            return_mode_idx,
+            field_choices,
+            picker_cursor: 0,
+            picker_edit: PickerInlineEdit::None,
+            response_root: spec.response_root.unwrap_or_else(|| "data".to_string()),
+            response_template: spec.response_template.unwrap_or_else(|| {
+                r#"{"endpoint":"{id}","plan":"${data.plan}","remaining":"${data.remaining_credits}"}"#
+                    .to_string()
+            }),
+            probed_json: latest_details.cloned(),
+            probe_status,
+            probing: false,
+            existing_ids,
+            error: None,
+        }
+    }
+
+    fn tab_field_count(&self) -> usize {
+        match self.studio_tab {
+            0 => 12,
+            1 => 12,
+            _ => 3,
         }
     }
 
@@ -248,11 +566,36 @@ impl CustomEndpointForm {
         HTTP_METHODS[self.method_idx]
     }
 
+    fn return_mode(&self) -> &'static str {
+        RETURN_MODES[self.return_mode_idx].0
+    }
+
+    fn sync_from_url(&mut self) {
+        if let Some((base_slug, base_label)) = derive_slug_and_label_from_url(&self.url) {
+            if !self.id_touched {
+                let unique = if !self
+                    .existing_ids
+                    .iter()
+                    .any(|x| x.eq_ignore_ascii_case(&base_slug))
+                {
+                    base_slug
+                } else {
+                    format!("{base_slug}-2")
+                };
+                self.id = unique;
+                self.sync_derived_defaults();
+            }
+            if !self.label_touched {
+                self.label = base_label;
+            }
+        }
+    }
+
     fn sync_derived_defaults(&mut self) {
         let trimmed = self.id.trim();
         if !self.endpoint_file_touched {
             if trimmed.is_empty() {
-                self.endpoint_file = "endpoints/custom.conf".to_string();
+                self.endpoint_file = "endpoints/custom-endpoint.conf".to_string();
             } else {
                 self.endpoint_file = format!("endpoints/{trimmed}.conf");
             }
@@ -262,31 +605,85 @@ impl CustomEndpointForm {
         }
     }
 
+    fn ingest_probed_json(&mut self, val: Value, elapsed_ms: u128) {
+        let flat = flatten_json_paths(&val);
+        let count = flat.len();
+        let prev_enabled: BTreeMap<String, String> = self
+            .field_choices
+            .iter()
+            .filter(|c| c.enabled)
+            .map(|c| (c.path.clone(), c.alias.clone()))
+            .collect();
+
+        let mut next_choices = Vec::new();
+        for (idx, (path, sample)) in flat.into_iter().enumerate() {
+            let default_alias = path.rsplit('.').next().unwrap_or(&path).to_string();
+            let (enabled, alias) = if let Some(al) = prev_enabled.get(&path) {
+                (true, al.clone())
+            } else {
+                (idx < 5, default_alias)
+            };
+            next_choices.push(JsonFieldChoice {
+                enabled,
+                alias,
+                path,
+                sample,
+            });
+        }
+        if !next_choices.is_empty() {
+            self.field_choices = next_choices;
+            self.picker_cursor = 0;
+            self.return_mode_idx = 0;
+        }
+        self.probed_json = Some(val);
+        self.probing = false;
+        self.error = None;
+        self.probe_status = Some(format!(
+            "200 OK in {elapsed_ms}ms — discovered {count} JSON paths (toggle with [Space] in Tab 3)"
+        ));
+    }
+
     fn active_buf_mut(&mut self) -> Option<&mut String> {
-        match self.active_field {
-            0 => Some(&mut self.id),
-            1 => Some(&mut self.label),
-            2 => Some(&mut self.url),
-            4 => {
+        match (self.studio_tab, self.active_field) {
+            (0, 1) => Some(&mut self.url),
+            (0, 2) => {
+                self.id_touched = true;
+                Some(&mut self.id)
+            }
+            (0, 3) => {
+                self.label_touched = true;
+                Some(&mut self.label)
+            }
+            (0, 5) => Some(&mut self.custom_header),
+            (0, 6) => {
                 self.endpoint_file_touched = true;
                 Some(&mut self.endpoint_file)
             }
-            5 => Some(&mut self.credential_file),
-            6 => {
+            (0, 7) => Some(&mut self.credential_file),
+            (0, 8) => {
                 self.credential_key_touched = true;
                 Some(&mut self.credential_key)
             }
-            7 => Some(&mut self.bearer_token),
-            8 => Some(&mut self.remaining_path),
-            9 => Some(&mut self.quota_pct_path),
-            10 => Some(&mut self.return_json_spec),
-            11 => Some(&mut self.currency),
-            12 => Some(&mut self.cache_ttl),
+            (0, 9) => Some(&mut self.bearer_token),
+            (0, 10) => Some(&mut self.cache_ttl),
+            (1, 1) => Some(&mut self.plan_path),
+            (1, 2) => Some(&mut self.remaining_path),
+            (1, 3) => Some(&mut self.used_path),
+            (1, 4) => Some(&mut self.total_path),
+            (1, 5) => Some(&mut self.currency),
+            (1, 6) => Some(&mut self.quota_name),
+            (1, 7) => Some(&mut self.quota_pct_path),
+            (1, 8) => Some(&mut self.quota_reset_path),
+            (1, 9) => Some(&mut self.input_tokens_path),
+            (1, 10) => Some(&mut self.output_tokens_path),
+            (1, 11) => Some(&mut self.requests_path),
+            (2, 2) if self.return_mode() == "subtree_root" => Some(&mut self.response_root),
+            (2, 2) if self.return_mode() == "template" => Some(&mut self.response_template),
             _ => None,
         }
     }
 
-    fn build_submission(&self) -> Result<CustomEndpointSubmission, String> {
+    fn build_spec_draft(&self) -> Result<CustomEndpointSpec, String> {
         let id = self.id.trim().to_string();
         if id.is_empty() {
             return Err("Endpoint ID is required".to_string());
@@ -296,11 +693,6 @@ impl CustomEndpointForm {
             .trim()
             .parse()
             .map_err(|_| "Cache TTL must be a positive integer".to_string())?;
-        let endpoint_file = if self.endpoint_file.trim().is_empty() {
-            format!("endpoints/{id}.conf")
-        } else {
-            self.endpoint_file.trim().to_string()
-        };
         let credential_file = if self.credential_file.trim().is_empty() {
             ".config".to_string()
         } else {
@@ -311,17 +703,62 @@ impl CustomEndpointForm {
         } else {
             self.credential_key.trim().to_string()
         };
-        let (response_fields, response_template) = parse_return_json_input(&self.return_json_spec);
 
-        let spec = CustomEndpointSpec {
-            id: id.clone(),
+        let mut headers = BTreeMap::new();
+        if let Some((hk, hv)) = self.custom_header.split_once(':') {
+            if !hk.trim().is_empty() && !hv.trim().is_empty() {
+                headers.insert(hk.trim().to_string(), hv.trim().to_string());
+            }
+        }
+
+        let mut response_fields = None;
+        let mut response_root = None;
+        let mut response_template = None;
+
+        match self.return_mode() {
+            "picked_fields" => {
+                let picked: Vec<String> = self
+                    .field_choices
+                    .iter()
+                    .filter(|c| c.enabled && !c.path.trim().is_empty())
+                    .map(|c| {
+                        let leaf = c.path.rsplit('.').next().unwrap_or(&c.path);
+                        if c.alias.trim().is_empty() || c.alias.trim() == leaf {
+                            c.path.trim().to_string()
+                        } else {
+                            format!("{}:{}", c.alias.trim(), c.path.trim())
+                        }
+                    })
+                    .collect();
+                if !picked.is_empty() {
+                    response_fields = Some(picked.join(", "));
+                }
+            }
+            "subtree_root" => {
+                if !self.response_root.trim().is_empty() {
+                    response_root = Some(self.response_root.trim().to_string());
+                }
+            }
+            "template" => {
+                let (rf, rt) = parse_return_json_input(&self.response_template);
+                response_fields = rf;
+                response_template = rt;
+            }
+            _ => {}
+        }
+
+        let non_empty = |s: &str| (!s.trim().is_empty()).then(|| s.trim().to_string());
+
+        Ok(CustomEndpointSpec {
+            id,
             label: if self.label.trim().is_empty() {
-                id
+                ProviderKind::Custom.default_account_label().to_string()
             } else {
                 self.label.trim().to_string()
             },
             url: self.url.trim().to_string(),
             method: self.method().to_string(),
+            headers,
             credential_file,
             credential_key,
             currency: if self.currency.trim().is_empty() {
@@ -329,17 +766,32 @@ impl CustomEndpointForm {
             } else {
                 self.currency.trim().to_string()
             },
-            remaining_path: (!self.remaining_path.trim().is_empty())
-                .then(|| self.remaining_path.trim().to_string()),
-            quota_remaining_percent_path: (!self.quota_pct_path.trim().is_empty())
-                .then(|| self.quota_pct_path.trim().to_string()),
+            plan_path: non_empty(&self.plan_path),
+            remaining_path: non_empty(&self.remaining_path),
+            used_path: non_empty(&self.used_path),
+            total_path: non_empty(&self.total_path),
+            quota_name: non_empty(&self.quota_name),
+            quota_remaining_percent_path: non_empty(&self.quota_pct_path),
+            quota_resets_at_path: non_empty(&self.quota_reset_path),
+            input_tokens_path: non_empty(&self.input_tokens_path),
+            output_tokens_path: non_empty(&self.output_tokens_path),
+            requests_path: non_empty(&self.requests_path),
             response_fields,
+            response_root,
             response_template,
             cache_ttl_secs: ttl,
             ..CustomEndpointSpec::new_defaults()
-        };
-        spec.validate()?;
+        })
+    }
 
+    fn build_submission(&self) -> Result<CustomEndpointSubmission, String> {
+        let spec = self.build_spec_draft()?;
+        spec.validate()?;
+        let endpoint_file = if self.endpoint_file.trim().is_empty() {
+            format!("endpoints/{}.conf", spec.id)
+        } else {
+            self.endpoint_file.trim().to_string()
+        };
         let bearer_token =
             (!self.bearer_token.trim().is_empty()).then(|| self.bearer_token.trim().to_string());
 
@@ -349,6 +801,71 @@ impl CustomEndpointForm {
             bearer_token,
         })
     }
+
+    fn live_return_preview(&self) -> String {
+        let Ok(spec) = self.build_spec_draft() else {
+            return "{}".to_string();
+        };
+        let sample_source = self.probed_json.clone().unwrap_or_else(|| {
+            json!({
+                "status": "ok",
+                "trace_id": "tr_99182",
+                "data": {
+                    "plan": "Enterprise",
+                    "remaining_credits": 384.5,
+                    "used_credits": 115.5,
+                    "quota": {
+                        "remaining_percent": 76.9,
+                        "resets_at": "2027-01-01T00:00:00Z"
+                    },
+                    "tokens": { "requests": 1420 }
+                }
+            })
+        });
+        let shaped = shape_returned_json(&spec, &sample_source);
+        serde_json::to_string_pretty(&shaped).unwrap_or_else(|_| shaped.to_string())
+    }
+}
+
+fn default_seed_field_choices() -> Vec<JsonFieldChoice> {
+    vec![
+        JsonFieldChoice {
+            enabled: true,
+            alias: "plan".to_string(),
+            path: "data.plan".to_string(),
+            sample: "\"Enterprise\"".to_string(),
+        },
+        JsonFieldChoice {
+            enabled: true,
+            alias: "remaining_usd".to_string(),
+            path: "data.remaining_credits".to_string(),
+            sample: "384.5".to_string(),
+        },
+        JsonFieldChoice {
+            enabled: true,
+            alias: "reset_utc".to_string(),
+            path: "data.quota.resets_at".to_string(),
+            sample: "\"2027-01-01T00:00:00Z\"".to_string(),
+        },
+        JsonFieldChoice {
+            enabled: true,
+            alias: "requests".to_string(),
+            path: "data.tokens.requests".to_string(),
+            sample: "1420".to_string(),
+        },
+        JsonFieldChoice {
+            enabled: false,
+            alias: "used_credits".to_string(),
+            path: "data.used_credits".to_string(),
+            sample: "115.5".to_string(),
+        },
+        JsonFieldChoice {
+            enabled: false,
+            alias: "trace_id".to_string(),
+            path: "trace_id".to_string(),
+            sample: "\"tr_99182\"".to_string(),
+        },
+    ]
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -360,7 +877,7 @@ enum ViewMode {
 enum Modal {
     None,
     AddAccount(AddAccountForm),
-    BuildCustom(CustomEndpointForm),
+    BuildCustom(Box<CustomEndpointForm>),
     Prefs(PrefsModalState),
     ConfirmDelete { account_id: String },
 }
@@ -437,6 +954,15 @@ impl App {
         ResolvedTheme::from_settings(&self.ui_settings)
     }
 
+    fn existing_account_ids(&self) -> Vec<String> {
+        if let TuiSource::Local { config_path } = &self.source {
+            if let Ok(cfg) = load_config(config_path) {
+                return cfg.accounts.into_iter().map(|a| a.id).collect();
+            }
+        }
+        self.snapshots.iter().map(|s| s.account_id.clone()).collect()
+    }
+
     fn checked_ago_label(&self) -> String {
         match self.last_fetched_instant {
             Some(inst) => format!(
@@ -496,6 +1022,13 @@ impl App {
         self.clamp_selection();
     }
 
+    fn cycle_meter_style(&mut self) {
+        self.ui_settings.meter_style =
+            cycle_meter_style_name(&self.ui_settings.meter_style).to_string();
+        self.persist_settings();
+        self.status_notice = format!("Usage meter -> `{}`", self.ui_settings.meter_style);
+    }
+
     fn cycle_graph_window(&mut self) {
         self.ui_settings.graph_window_hours = match self.ui_settings.graph_window_hours {
             6 => 24,
@@ -503,7 +1036,7 @@ impl App {
             168 => 720,
             _ => 6,
         };
-        let _ = save_ui_settings(self.source.settings_anchor(), &self.ui_settings);
+        self.persist_settings();
         self.status_notice = format!(
             "Graph window -> {}h{}",
             self.ui_settings.graph_window_hours,
@@ -521,6 +1054,67 @@ impl App {
             _ => None,
         };
         self.modal = Modal::Prefs(PrefsModalState::new(cfg_opt.as_ref()));
+    }
+
+    fn open_edit_selected(&mut self) {
+        let ids = self.existing_account_ids();
+        let Some(sel) = self.selected_snapshot().cloned() else {
+            self.modal = Modal::AddAccount(AddAccountForm::new_prepopulated(ids, None));
+            return;
+        };
+        if let TuiSource::Local { config_path } = &self.source {
+            if let Ok(cfg) = load_config(config_path) {
+                if let Some(acc) = cfg.accounts.iter().find(|a| a.id == sel.account_id) {
+                    if acc.provider == ProviderKind::Custom {
+                        self.modal = Modal::BuildCustom(Box::new(
+                            CustomEndpointForm::from_existing_custom(
+                                acc,
+                                sel.details.as_ref(),
+                                ids,
+                            ),
+                        ));
+                    } else {
+                        self.modal =
+                            Modal::AddAccount(AddAccountForm::from_existing_account(acc, ids));
+                    }
+                    return;
+                }
+            }
+        }
+        self.modal = Modal::AddAccount(AddAccountForm::new_prepopulated(ids, Some(sel.provider)));
+    }
+
+    fn trigger_custom_probe(&mut self) {
+        let Modal::BuildCustom(form) = &mut self.modal else {
+            return;
+        };
+        let spec = match form.build_spec_draft() {
+            Ok(s) => s,
+            Err(e) => {
+                form.error = Some(e);
+                return;
+            }
+        };
+        let https_prefix = concat!("https", "://");
+        let http_prefix = concat!("http", "://");
+        if !spec.url.starts_with(https_prefix) && !spec.url.starts_with(http_prefix) {
+            form.error = Some("Enter a full Endpoint URL to probe".to_string());
+            return;
+        }
+        form.probing = true;
+        form.error = None;
+        form.probe_status = Some(format!("Probing {} {}...", spec.method, spec.url));
+        let inline_tok =
+            (!form.bearer_token.trim().is_empty()).then(|| form.bearer_token.trim().to_string());
+        let http = self.http.clone();
+        let base_dir = self.source.base_dir();
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            let res =
+                probe_custom_endpoint(&http, &spec, inline_tok.as_deref(), base_dir.as_deref())
+                    .await;
+            let _ = tx.send(BgMessage::CustomProbed(res));
+        });
     }
 
     fn persist_settings(&mut self) {
@@ -601,7 +1195,7 @@ impl App {
         let http = self.http.clone();
         let tx = self.tx.clone();
         self.status_notice = format!(
-            "Constructing custom endpoint `{}` ({})...",
+            "Saving custom endpoint `{}` ({})...",
             sub.spec.id, sub.endpoint_file
         );
         tokio::spawn(async move {
@@ -678,6 +1272,17 @@ async fn run_event_loop(
                 BgMessage::AccountMutated(Err(e)) => {
                     app.status_notice = format!("Account error: {e}");
                 }
+                BgMessage::CustomProbed(res) => {
+                    if let Modal::BuildCustom(form) = &mut app.modal {
+                        match res {
+                            Ok((json_val, ms)) => form.ingest_probed_json(json_val, ms),
+                            Err(e) => {
+                                form.probing = false;
+                                form.error = Some(e);
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -695,7 +1300,7 @@ async fn run_event_loop(
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
-                if handle_key(app, key.code) {
+                if handle_key(app, key.code, key.modifiers) {
                     return Ok(());
                 }
             }
@@ -703,7 +1308,7 @@ async fn run_event_loop(
     }
 }
 
-fn handle_key(app: &mut App, code: KeyCode) -> bool {
+fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> bool {
     match &mut app.modal {
         Modal::None => match code {
             KeyCode::Char('q') => return true,
@@ -751,10 +1356,19 @@ fn handle_key(app: &mut App, code: KeyCode) -> bool {
             KeyCode::Char('r') => app.trigger_refresh(false),
             KeyCode::Char('R') => app.trigger_refresh(true),
             KeyCode::Char('f') => app.cycle_filter(),
+            KeyCode::Char('m') => app.cycle_meter_style(),
             KeyCode::Char('g') => app.cycle_graph_window(),
             KeyCode::Char('s') | KeyCode::Char(',') => app.open_prefs(),
-            KeyCode::Char('a') => app.modal = Modal::AddAccount(AddAccountForm::new()),
-            KeyCode::Char('c') => app.modal = Modal::BuildCustom(CustomEndpointForm::new()),
+            KeyCode::Char('a') => {
+                let ids = app.existing_account_ids();
+                app.modal = Modal::AddAccount(AddAccountForm::new_prepopulated(ids, None));
+            }
+            KeyCode::Char('c') => {
+                let ids = app.existing_account_ids();
+                app.modal =
+                    Modal::BuildCustom(Box::new(CustomEndpointForm::new_prepopulated(ids)));
+            }
+            KeyCode::Char('e') => app.open_edit_selected(),
             KeyCode::Char('d') => {
                 if let Some(sel) = app.selected_snapshot() {
                     app.modal = Modal::ConfirmDelete {
@@ -951,54 +1565,280 @@ fn handle_key(app: &mut App, code: KeyCode) -> bool {
             },
             _ => {}
         },
-        Modal::BuildCustom(form) => match code {
-            KeyCode::Esc => app.modal = Modal::None,
-            KeyCode::Tab | KeyCode::Down => {
-                form.active_field = (form.active_field + 1) % CustomEndpointForm::FIELD_COUNT;
-            }
-            KeyCode::BackTab | KeyCode::Up => {
-                form.active_field = if form.active_field == 0 {
-                    CustomEndpointForm::FIELD_COUNT - 1
-                } else {
-                    form.active_field - 1
-                };
-            }
-            KeyCode::Left | KeyCode::Right if form.active_field == 3 => {
-                form.method_idx = (form.method_idx + 1) % HTTP_METHODS.len();
-            }
-            KeyCode::Backspace => {
-                let was_id = form.active_field == 0;
-                if let Some(buf) = form.active_buf_mut() {
-                    buf.pop();
-                }
-                if was_id {
-                    form.sync_derived_defaults();
-                }
-            }
-            KeyCode::Char(c) => {
-                let was_id = form.active_field == 0;
-                if let Some(buf) = form.active_buf_mut() {
-                    buf.push(c);
-                }
-                if was_id {
-                    form.sync_derived_defaults();
-                }
-            }
-            KeyCode::Enter => match form.build_submission() {
-                Ok(sub) => {
-                    app.modal = Modal::None;
-                    app.submit_custom_endpoint(sub);
-                }
-                Err(e) => form.error = Some(e),
-            },
-            _ => {}
-        },
+        Modal::BuildCustom(_) => {
+            handle_custom_studio_key(app, code, modifiers);
+        }
     }
     false
 }
 
+fn handle_custom_studio_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+    let mut do_probe = false;
+    let mut do_submit: Option<CustomEndpointSubmission> = None;
+    let mut do_close = false;
+
+    if let Modal::BuildCustom(form) = &mut app.modal {
+        match &mut form.picker_edit {
+            PickerInlineEdit::RenameAlias { idx, buf } => {
+                match code {
+                    KeyCode::Esc => form.picker_edit = PickerInlineEdit::None,
+                    KeyCode::Backspace => {
+                        buf.pop();
+                    }
+                    KeyCode::Char(c) if !c.is_control() => {
+                        buf.push(c);
+                    }
+                    KeyCode::Enter => {
+                        let new_alias = buf.trim().to_string();
+                        let target = *idx;
+                        if let Some(choice) = form.field_choices.get_mut(target) {
+                            if !new_alias.is_empty() {
+                                choice.alias = new_alias;
+                                choice.enabled = true;
+                            }
+                        }
+                        form.picker_edit = PickerInlineEdit::None;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            PickerInlineEdit::AddCustomField { buf } => {
+                match code {
+                    KeyCode::Esc => form.picker_edit = PickerInlineEdit::None,
+                    KeyCode::Backspace => {
+                        buf.pop();
+                    }
+                    KeyCode::Char(c) if !c.is_control() => {
+                        buf.push(c);
+                    }
+                    KeyCode::Enter => {
+                        let raw = buf.trim().to_string();
+                        if !raw.is_empty() {
+                            let (alias, path) = if let Some((a, p)) = raw.split_once(':') {
+                                (a.trim().to_string(), p.trim().to_string())
+                            } else {
+                                let leaf = raw.rsplit('.').next().unwrap_or(&raw).to_string();
+                                (leaf, raw)
+                            };
+                            form.field_choices.push(JsonFieldChoice {
+                                enabled: true,
+                                alias,
+                                path,
+                                sample: "(custom)".to_string(),
+                            });
+                            form.picker_cursor = form.field_choices.len().saturating_sub(1);
+                        }
+                        form.picker_edit = PickerInlineEdit::None;
+                    }
+                    _ => {}
+                }
+                return;
+            }
+            PickerInlineEdit::None => {}
+        }
+
+        if modifiers.contains(KeyModifiers::CONTROL) {
+            match code {
+                KeyCode::Char('t') | KeyCode::Char('T') => {
+                    do_probe = true;
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') => match form.build_submission() {
+                    Ok(sub) => do_submit = Some(sub),
+                    Err(e) => form.error = Some(e),
+                },
+                KeyCode::Right => {
+                    form.studio_tab = (form.studio_tab + 1) % STUDIO_TABS.len();
+                    form.active_field = 0;
+                    return;
+                }
+                KeyCode::Left => {
+                    form.studio_tab = if form.studio_tab == 0 {
+                        STUDIO_TABS.len() - 1
+                    } else {
+                        form.studio_tab - 1
+                    };
+                    form.active_field = 0;
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        match code {
+            KeyCode::F(1) => {
+                form.studio_tab = 0;
+                form.active_field = 0;
+                return;
+            }
+            KeyCode::F(2) => {
+                form.studio_tab = 1;
+                form.active_field = 0;
+                return;
+            }
+            KeyCode::F(3) => {
+                form.studio_tab = 2;
+                form.active_field = 0;
+                return;
+            }
+            _ => {}
+        }
+
+        if !do_probe && do_submit.is_none() {
+            let in_checklist = form.studio_tab == 2
+                && form.active_field == 2
+                && form.return_mode() == "picked_fields";
+
+            match code {
+                KeyCode::Esc => do_close = true,
+                KeyCode::Left if form.active_field == 0 => {
+                    form.studio_tab = if form.studio_tab == 0 {
+                        STUDIO_TABS.len() - 1
+                    } else {
+                        form.studio_tab - 1
+                    };
+                }
+                KeyCode::Right if form.active_field == 0 => {
+                    form.studio_tab = (form.studio_tab + 1) % STUDIO_TABS.len();
+                }
+                KeyCode::Left | KeyCode::Right
+                    if form.studio_tab == 0 && form.active_field == 4 =>
+                {
+                    form.method_idx = (form.method_idx + 1) % HTTP_METHODS.len();
+                }
+                KeyCode::Left if form.studio_tab == 2 && form.active_field == 1 => {
+                    form.return_mode_idx = if form.return_mode_idx == 0 {
+                        RETURN_MODES.len() - 1
+                    } else {
+                        form.return_mode_idx - 1
+                    };
+                }
+                KeyCode::Right if form.studio_tab == 2 && form.active_field == 1 => {
+                    form.return_mode_idx = (form.return_mode_idx + 1) % RETURN_MODES.len();
+                }
+                KeyCode::Up if in_checklist && form.picker_cursor > 0 => {
+                    form.picker_cursor -= 1;
+                }
+                KeyCode::Down
+                    if in_checklist && form.picker_cursor + 1 < form.field_choices.len() =>
+                {
+                    form.picker_cursor += 1;
+                }
+                KeyCode::Char('k') if in_checklist && form.picker_cursor > 0 => {
+                    form.picker_cursor -= 1;
+                }
+                KeyCode::Char('j')
+                    if in_checklist && form.picker_cursor + 1 < form.field_choices.len() =>
+                {
+                    form.picker_cursor += 1;
+                }
+                KeyCode::Char(' ') if in_checklist => {
+                    if let Some(item) = form.field_choices.get_mut(form.picker_cursor) {
+                        item.enabled = !item.enabled;
+                    }
+                }
+                KeyCode::Char('a') if in_checklist => {
+                    let any_off = form.field_choices.iter().any(|c| !c.enabled);
+                    for c in &mut form.field_choices {
+                        c.enabled = any_off;
+                    }
+                }
+                KeyCode::Char('r') if in_checklist => {
+                    if let Some(item) = form.field_choices.get(form.picker_cursor) {
+                        form.picker_edit = PickerInlineEdit::RenameAlias {
+                            idx: form.picker_cursor,
+                            buf: item.alias.clone(),
+                        };
+                    }
+                }
+                KeyCode::Char('n') if in_checklist => {
+                    form.picker_edit = PickerInlineEdit::AddCustomField { buf: String::new() };
+                }
+                KeyCode::Char('1') if in_checklist => {
+                    if let Some(item) = form.field_choices.get(form.picker_cursor) {
+                        form.remaining_path = item.path.clone();
+                        form.probe_status =
+                            Some(format!("Bound `{}` -> Balance Remaining Path", item.path));
+                    }
+                }
+                KeyCode::Char('2') if in_checklist => {
+                    if let Some(item) = form.field_choices.get(form.picker_cursor) {
+                        form.quota_pct_path = item.path.clone();
+                        form.probe_status =
+                            Some(format!("Bound `{}` -> Quota Remaining % Path", item.path));
+                    }
+                }
+                KeyCode::Char('3') if in_checklist => {
+                    if let Some(item) = form.field_choices.get(form.picker_cursor) {
+                        form.quota_reset_path = item.path.clone();
+                        form.probe_status =
+                            Some(format!("Bound `{}` -> Quota Reset Timestamp Path", item.path));
+                    }
+                }
+                KeyCode::Tab | KeyCode::Down => {
+                    let count = form.tab_field_count();
+                    form.active_field = (form.active_field + 1) % count;
+                }
+                KeyCode::BackTab | KeyCode::Up => {
+                    let count = form.tab_field_count();
+                    form.active_field = if form.active_field == 0 {
+                        count - 1
+                    } else {
+                        form.active_field - 1
+                    };
+                }
+                KeyCode::Backspace => {
+                    let was_url = form.studio_tab == 0 && form.active_field == 1;
+                    let was_id = form.studio_tab == 0 && form.active_field == 2;
+                    if let Some(buf) = form.active_buf_mut() {
+                        buf.pop();
+                    }
+                    if was_url {
+                        form.sync_from_url();
+                    } else if was_id {
+                        form.sync_derived_defaults();
+                    }
+                }
+                KeyCode::Char(c) => {
+                    let was_url = form.studio_tab == 0 && form.active_field == 1;
+                    let was_id = form.studio_tab == 0 && form.active_field == 2;
+                    if let Some(buf) = form.active_buf_mut() {
+                        buf.push(c);
+                    }
+                    if was_url {
+                        form.sync_from_url();
+                    } else if was_id {
+                        form.sync_derived_defaults();
+                    }
+                }
+                KeyCode::Enter => {
+                    if form.studio_tab == 0 && form.active_field == 11 {
+                        do_probe = true;
+                    } else {
+                        match form.build_submission() {
+                            Ok(sub) => do_submit = Some(sub),
+                            Err(e) => form.error = Some(e),
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if do_close {
+        app.modal = Modal::None;
+    } else if do_probe {
+        app.trigger_custom_probe();
+    } else if let Some(sub) = do_submit {
+        app.modal = Modal::None;
+        app.submit_custom_endpoint(sub);
+    }
+}
+
 fn draw_ui(f: &mut Frame, app: &mut App) {
     let theme = app.theme();
+    let vlayout = resolve_viewport_layout(&app.ui_settings, f.area());
 
     match app.view_mode {
         ViewMode::Dashboard { detail_tab } => {
@@ -1029,31 +1869,41 @@ fn draw_ui(f: &mut Frame, app: &mut App) {
                     Constraint::Min(8),
                     Constraint::Length(2),
                 ])
-                .split(f.area());
+                .split(vlayout.viewport);
 
-            draw_header(f, chunks[0], app, &theme);
+            draw_header(f, chunks[0], app, &theme, &vlayout);
 
             let body = Layout::default()
                 .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+                .constraints([
+                    Constraint::Percentage(58),
+                    Constraint::Length(vlayout.split_gap),
+                    Constraint::Min(28),
+                ])
                 .split(chunks[1]);
 
-            draw_accounts_table(f, body[0], app, &theme);
-            draw_detail_panel(f, body[1], app, &theme);
+            draw_accounts_table(f, body[0], app, &theme, &vlayout);
+            draw_detail_panel(f, body[2], app, &theme, &vlayout);
             draw_footer(f, chunks[2], app, &theme);
         }
     }
 
     match &app.modal {
         Modal::None => {}
-        Modal::AddAccount(form) => draw_add_modal(f, form, &theme),
-        Modal::BuildCustom(form) => draw_custom_modal(f, form, &theme),
+        Modal::AddAccount(form) => draw_add_modal(f, form, &theme, &vlayout),
+        Modal::BuildCustom(form) => draw_custom_modal(f, form, &theme, &vlayout),
         Modal::Prefs(prefs) => draw_prefs_modal(f, prefs, &app.ui_settings, &theme),
-        Modal::ConfirmDelete { account_id } => draw_delete_modal(f, account_id, &theme),
+        Modal::ConfirmDelete { account_id } => draw_delete_modal(f, account_id, &theme, &vlayout),
     }
 }
 
-fn draw_header(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
+fn draw_header(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    theme: &ResolvedTheme,
+    vlayout: &ViewportLayout,
+) {
     let ok_count = app
         .snapshots
         .iter()
@@ -1095,6 +1945,10 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
+            format!(" Meter:{} ", app.ui_settings.meter_style),
+            Style::default().fg(theme.border_accent),
+        ),
+        Span::styled(
             format!(" Filter:{filter_txt}"),
             Style::default().fg(theme.warning),
         ),
@@ -1107,11 +1961,19 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
 
     let block = Block::default()
         .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .padding(vlayout.header_pad)
         .border_style(Style::default().fg(theme.border_muted));
     f.render_widget(Paragraph::new(line).block(block), area);
 }
 
-fn draw_accounts_table(f: &mut Frame, area: Rect, app: &mut App, theme: &ResolvedTheme) {
+fn draw_accounts_table(
+    f: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    theme: &ResolvedTheme,
+    vlayout: &ViewportLayout,
+) {
     let now_secs = now_unix_secs();
     let settings = app.ui_settings.clone();
     let visible = app.visible_snapshots();
@@ -1136,7 +1998,7 @@ fn draw_accounts_table(f: &mut Frame, area: Rect, app: &mut App, theme: &Resolve
                 QueryStatus::Ok => (if snap.cached { "OK*" } else { "OK" }, theme.success),
                 QueryStatus::Error => ("ERR", theme.error),
             };
-            let metric = summarize_metric(snap, &settings, theme);
+            let metric = summarize_metric_line(snap, &settings, theme);
             let reset = summarize_reset(snap, &settings, now_secs);
             Row::new(vec![
                 Cell::from(snap.label.clone()).style(Style::default().fg(theme.text)),
@@ -1147,18 +2009,18 @@ fn draw_accounts_table(f: &mut Frame, area: Rect, app: &mut App, theme: &Resolve
                         .fg(status_color)
                         .add_modifier(Modifier::BOLD),
                 ),
-                Cell::from(metric).style(Style::default().fg(theme.text)),
+                Cell::from(metric),
                 Cell::from(reset).style(Style::default().fg(theme.dim)),
             ])
         })
         .collect();
 
     let widths = [
-        Constraint::Percentage(21),
+        Constraint::Percentage(22),
         Constraint::Percentage(16),
         Constraint::Length(7),
-        Constraint::Percentage(35),
-        Constraint::Percentage(21),
+        Constraint::Percentage(37),
+        Constraint::Percentage(18),
     ];
 
     let table = Table::new(rows, widths)
@@ -1172,6 +2034,8 @@ fn draw_accounts_table(f: &mut Frame, area: Rect, app: &mut App, theme: &Resolve
                         .add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .padding(vlayout.panel_pad)
                 .border_style(Style::default().fg(theme.border)),
         )
         .row_highlight_style(
@@ -1185,7 +2049,13 @@ fn draw_accounts_table(f: &mut Frame, area: Rect, app: &mut App, theme: &Resolve
     f.render_stateful_widget(table, area, &mut app.table_state);
 }
 
-fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
+fn draw_detail_panel(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    theme: &ResolvedTheme,
+    vlayout: &ViewportLayout,
+) {
     let now_secs = now_unix_secs();
     let mut lines: Vec<Line> = Vec::new();
     if let Some(snap) = app.selected_snapshot() {
@@ -1198,7 +2068,7 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme
             Span::raw("   "),
             Span::styled("Provider: ", Style::default().fg(theme.dim)),
             Span::styled(
-                snap.provider.as_str(),
+                snap.provider.display_name(),
                 Style::default().fg(theme.border_accent),
             ),
         ]));
@@ -1247,7 +2117,6 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme
             )));
             for q in &snap.quotas {
                 let rem = q.remaining_percent.unwrap_or(0.0);
-                let bar = render_bar(rem, 12, theme);
                 let color = if rem > 40.0 {
                     theme.success
                 } else if rem > 15.0 {
@@ -1255,18 +2124,24 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme
                 } else {
                     theme.error
                 };
-                let short_name: String = q.name.chars().take(20).collect();
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("  {short_name:<20} "),
-                        Style::default().fg(theme.text),
-                    ),
-                    Span::styled(bar, Style::default().fg(color)),
-                    Span::styled(
-                        format!(" {:>5.1}% left", rem),
-                        Style::default().fg(theme.text),
-                    ),
-                ]));
+                let short_name: String = q.name.chars().take(18).collect();
+                let mut q_spans = vec![Span::styled(
+                    format!("  {short_name:<18} "),
+                    Style::default().fg(theme.text),
+                )];
+                q_spans.extend(render_meter_spans(
+                    (rem / 100.0).clamp(0.0, 1.0),
+                    ((100.0 - rem) / 100.0).clamp(0.0, 1.0),
+                    10,
+                    &app.ui_settings.meter_style,
+                    theme,
+                    true,
+                ));
+                q_spans.push(Span::styled(
+                    format!(" {:>5.1}% left", rem),
+                    Style::default().fg(color),
+                ));
+                lines.push(Line::from(q_spans));
                 if let Some(reset) = &q.resets_at {
                     lines.push(Line::from(Span::styled(
                         format!(
@@ -1330,16 +2205,12 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme
                     .fg(theme.border_accent)
                     .add_modifier(Modifier::BOLD),
             )));
+            let in_fmt =
+                format_number_pref(tok.input_tokens as f64, app.ui_settings.compact_numbers, 0);
+            let out_fmt =
+                format_number_pref(tok.output_tokens as f64, app.ui_settings.compact_numbers, 0);
             lines.push(Line::from(Span::styled(
-                format!(
-                    "  In: {}   Out: {}",
-                    format_number_pref(tok.input_tokens as f64, app.ui_settings.compact_numbers, 0),
-                    format_number_pref(
-                        tok.output_tokens as f64,
-                        app.ui_settings.compact_numbers,
-                        0
-                    )
-                ),
+                format!("  In: {in_fmt}   Out: {out_fmt}"),
                 Style::default().fg(theme.text),
             )));
             if let Some(reqs) = tok.requests {
@@ -1354,7 +2225,7 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme
         if matches!(snap.provider, ProviderKind::Custom) {
             if let Some(details) = &snap.details {
                 lines.push(Line::from(Span::styled(
-                    "Returned Custom JSON:",
+                    "Returned Custom JSON ([e] to edit fields):",
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
@@ -1371,7 +2242,6 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme
             }
         }
 
-        // Conditional Time-Paired Daemon Graph Widget inside Classic Detail Panel
         if app.daemon_active || !app.samples.is_empty() {
             let single = vec![snap.clone()];
             append_daemon_graph_widget(
@@ -1383,7 +2253,7 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme
                 theme,
                 app.daemon_active,
                 now_secs,
-                area.width.saturating_sub(4) as usize,
+                area.width.saturating_sub(6) as usize,
             );
         }
     } else {
@@ -1392,7 +2262,7 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme
             Style::default().fg(theme.warning),
         )));
         lines.push(Line::from(Span::styled(
-            "Press [a] to add a provider, [c] for custom endpoint, or [s] for settings.",
+            "Press [a] to add a provider, [c] for custom endpoint studio, or [s] for settings.",
             Style::default().fg(theme.muted),
         )));
     }
@@ -1407,6 +2277,8 @@ fn draw_detail_panel(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme
                         .add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .padding(vlayout.panel_pad)
                 .border_style(Style::default().fg(theme.border_muted)),
         )
         .wrap(Wrap { trim: false });
@@ -1419,20 +2291,20 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
         Span::styled(" Nav  ", Style::default().fg(theme.text)),
         Span::styled("[v]", Style::default().fg(theme.accent)),
         Span::styled(" Dashboard  ", Style::default().fg(theme.text)),
+        Span::styled("[m]", Style::default().fg(theme.accent)),
+        Span::styled(" Meter  ", Style::default().fg(theme.text)),
         Span::styled("[s]", Style::default().fg(theme.accent)),
-        Span::styled(" Settings  ", Style::default().fg(theme.text)),
+        Span::styled(" Prefs  ", Style::default().fg(theme.text)),
+        Span::styled("[a/e]", Style::default().fg(theme.success)),
+        Span::styled(" Add/Edit  ", Style::default().fg(theme.text)),
+        Span::styled("[c]", Style::default().fg(theme.border_accent)),
+        Span::styled(" Endpoint Studio  ", Style::default().fg(theme.text)),
         Span::styled("[g]", Style::default().fg(theme.success)),
         Span::styled(" Graph  ", Style::default().fg(theme.text)),
-        Span::styled("[a]", Style::default().fg(theme.success)),
-        Span::styled(" Add  ", Style::default().fg(theme.text)),
-        Span::styled("[c]", Style::default().fg(theme.border_accent)),
-        Span::styled(" Custom  ", Style::default().fg(theme.text)),
         Span::styled("[d]", Style::default().fg(theme.error)),
         Span::styled(" Del  ", Style::default().fg(theme.text)),
-        Span::styled("[f]", Style::default().fg(theme.warning)),
-        Span::styled(" Filter  ", Style::default().fg(theme.text)),
         Span::styled("[r/R]", Style::default().fg(theme.border_accent)),
-        Span::styled(" Refresh  ", Style::default().fg(theme.text)),
+        Span::styled(" Sync  ", Style::default().fg(theme.text)),
         Span::styled("[q]", Style::default().fg(theme.error)),
         Span::styled(" Quit", Style::default().fg(theme.text)),
     ]);
@@ -1443,11 +2315,16 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App, theme: &ResolvedTheme) {
     f.render_widget(Paragraph::new(vec![keys, status]), area);
 }
 
-fn draw_add_modal(f: &mut Frame, form: &AddAccountForm, theme: &ResolvedTheme) {
-    let popup = centered_rect(68, 65, f.area());
+fn draw_add_modal(
+    f: &mut Frame,
+    form: &AddAccountForm,
+    theme: &ResolvedTheme,
+    vlayout: &ViewportLayout,
+) {
+    let popup = centered_rect(68, 66, f.area());
     f.render_widget(Clear, popup);
 
-    let field_row = |idx: usize, title: &str, value: String| {
+    let field_row = |idx: usize, title: &str, value: String, auto_tag: bool| {
         let active = form.active_field == idx;
         let prefix = if active { theme.cursor } else { "  " };
         let style = if active {
@@ -1457,8 +2334,8 @@ fn draw_add_modal(f: &mut Frame, form: &AddAccountForm, theme: &ResolvedTheme) {
         } else {
             Style::default().fg(theme.text)
         };
-        Line::from(vec![
-            Span::styled(format!("{prefix}{title:<14}: "), style),
+        let mut spans = vec![
+            Span::styled(format!("{prefix}{title:<15}: "), style),
             Span::styled(
                 value,
                 if active {
@@ -1467,28 +2344,44 @@ fn draw_add_modal(f: &mut Frame, form: &AddAccountForm, theme: &ResolvedTheme) {
                     Style::default().fg(theme.muted)
                 },
             ),
-        ])
+        ];
+        if auto_tag {
+            spans.push(Span::styled(
+                "  (auto-filled)",
+                Style::default().fg(theme.dim),
+            ));
+        }
+        Line::from(spans)
     };
 
     let mut lines = vec![
-        Line::raw(""),
-        field_row(0, "Account ID", form.id.clone()),
+        field_row(0, "Account ID", form.id.clone(), !form.id_touched),
         field_row(
             1,
             "Provider",
-            format!("◀ {} ▶", form.provider().as_str()),
+            format!(
+                "◀ {} ({}) ▶",
+                form.provider().display_name(),
+                form.provider().as_str()
+            ),
+            false,
         ),
-        field_row(2, "Label", form.label.clone()),
-        field_row(3, "Auth Key", form.auth_key.clone()),
-        field_row(4, "Auth Value", form.auth_value.clone()),
-        field_row(5, "Cache TTL (s)", form.cache_ttl.clone()),
+        field_row(
+            2,
+            "Provider Label",
+            form.label.clone(),
+            !form.label_touched,
+        ),
+        field_row(3, "Auth Key", form.auth_key.clone(), false),
+        field_row(4, "Auth Value", form.auth_value.clone(), false),
+        field_row(5, "Cache TTL (s)", form.cache_ttl.clone(), false),
         Line::raw(""),
         Line::from(Span::styled(
-            "  Tip: Use `env:VAR` or `.config:KEY` in Auth Value (or press [c] for Custom Endpoint Wizard).",
+            "  Switching Provider (←/→) auto-populates unique Account ID, Label, and Auth defaults.",
             Style::default().fg(theme.dim),
         )),
         Line::from(Span::styled(
-            "  [Tab/↑↓] Field   [←/→] Change Provider   [Enter] Save   [Esc] Cancel",
+            "  [Tab/↑↓] Field   [←/→] Change Provider   [Enter] Save Account   [Esc] Cancel",
             Style::default().fg(theme.border_accent),
         )),
     ];
@@ -1503,27 +2396,67 @@ fn draw_add_modal(f: &mut Frame, form: &AddAccountForm, theme: &ResolvedTheme) {
         )));
     }
 
+    let title = if form.is_editing {
+        " Edit Provider Account "
+    } else {
+        " Add Provider Account (Auto-Prepopulated) "
+    };
+
     let modal = Paragraph::new(lines)
         .block(
             Block::default()
                 .title(Span::styled(
-                    " Add / Update Account ",
+                    title,
                     Style::default()
                         .fg(theme.success)
                         .add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .padding(vlayout.modal_pad)
                 .border_style(Style::default().fg(theme.success)),
         )
         .wrap(Wrap { trim: false });
     f.render_widget(modal, popup);
 }
 
-fn draw_custom_modal(f: &mut Frame, form: &CustomEndpointForm, theme: &ResolvedTheme) {
-    let popup = centered_rect(76, 86, f.area());
+fn draw_custom_modal(
+    f: &mut Frame,
+    form: &CustomEndpointForm,
+    theme: &ResolvedTheme,
+    vlayout: &ViewportLayout,
+) {
+    let popup = centered_rect(84, 88, f.area());
     f.render_widget(Clear, popup);
 
-    let field_row = |idx: usize, title: &str, value: String| {
+    let mut lines: Vec<Line> = Vec::new();
+
+    let tab_focused = form.active_field == 0;
+    let mut tab_spans = vec![Span::styled(
+        if tab_focused { theme.cursor } else { "  " },
+        Style::default().fg(theme.accent),
+    )];
+    for (idx, name) in STUDIO_TABS.iter().enumerate() {
+        let active = form.studio_tab == idx;
+        let st = if active {
+            Style::default()
+                .fg(theme.badge_fg)
+                .bg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.muted)
+        };
+        tab_spans.push(Span::styled(format!(" {name} "), st));
+        tab_spans.push(Span::raw("  "));
+    }
+    tab_spans.push(Span::styled(
+        "[←/→ or F1-F3]",
+        Style::default().fg(theme.dim),
+    ));
+    lines.push(Line::from(tab_spans));
+    lines.push(Line::raw(""));
+
+    let field_row = |idx: usize, title: &str, value: String, note: Option<&str>| {
         let active = form.active_field == idx;
         let prefix = if active { theme.cursor } else { "  " };
         let style = if active {
@@ -1533,7 +2466,7 @@ fn draw_custom_modal(f: &mut Frame, form: &CustomEndpointForm, theme: &ResolvedT
         } else {
             Style::default().fg(theme.text)
         };
-        Line::from(vec![
+        let mut spans = vec![
             Span::styled(format!("{prefix}{title:<16}: "), style),
             Span::styled(
                 value,
@@ -1543,57 +2476,312 @@ fn draw_custom_modal(f: &mut Frame, form: &CustomEndpointForm, theme: &ResolvedT
                     Style::default().fg(theme.muted)
                 },
             ),
-        ])
+        ];
+        if let Some(n) = note {
+            spans.push(Span::styled(
+                format!("  {n}"),
+                Style::default().fg(theme.dim),
+            ));
+        }
+        Line::from(spans)
     };
 
-    let masked_token = if form.bearer_token.is_empty() {
-        "(leave blank to read existing key in .config)".to_string()
-    } else {
-        "•".repeat(form.bearer_token.chars().count().min(36))
-    };
+    match form.studio_tab {
+        0 => {
+            let masked_token = if form.bearer_token.is_empty() {
+                "(reads existing key from .config)".to_string()
+            } else {
+                "•".repeat(form.bearer_token.chars().count().min(32))
+            };
+            lines.push(field_row(
+                1,
+                "Endpoint URL",
+                form.url.clone(),
+                Some("(auto-populates ID & Label)"),
+            ));
+            lines.push(field_row(
+                2,
+                "Endpoint ID",
+                form.id.clone(),
+                (!form.id_touched).then_some("(auto)"),
+            ));
+            lines.push(field_row(
+                3,
+                "Provider Label",
+                form.label.clone(),
+                (!form.label_touched).then_some("(auto)"),
+            ));
+            lines.push(field_row(
+                4,
+                "HTTP Method",
+                format!("◀ {} ▶", form.method()),
+                None,
+            ));
+            lines.push(field_row(
+                5,
+                "Custom Header",
+                if form.custom_header.is_empty() && form.active_field != 5 {
+                    "(optional `X-Org: my-team`)".to_string()
+                } else {
+                    form.custom_header.clone()
+                },
+                None,
+            ));
+            lines.push(field_row(
+                6,
+                "Plain Config",
+                form.endpoint_file.clone(),
+                None,
+            ));
+            lines.push(field_row(
+                7,
+                ".config File",
+                form.credential_file.clone(),
+                None,
+            ));
+            lines.push(field_row(
+                8,
+                ".config Key",
+                form.credential_key.clone(),
+                None,
+            ));
+            lines.push(field_row(9, "Bearer Token", masked_token, None));
+            lines.push(field_row(10, "Cache TTL (s)", form.cache_ttl.clone(), None));
 
-    let bal_hint = if form.remaining_path.is_empty() && form.active_field != 8 {
-        "(auto-detect)".to_string()
-    } else {
-        form.remaining_path.clone()
-    };
-    let quota_hint = if form.quota_pct_path.is_empty() && form.active_field != 9 {
-        "(auto-detect)".to_string()
-    } else {
-        form.quota_pct_path.clone()
-    };
-    let json_hint = if form.return_json_spec.is_empty() && form.active_field != 10 {
-        "(full sanitized JSON, or `k:dot.path, ...` / `{\"k\":\"${dot.path}\"}`)".to_string()
-    } else {
-        form.return_json_spec.clone()
-    };
+            let btn_active = form.active_field == 11;
+            let btn_label = if form.probing {
+                " [ Probing live endpoint... ] "
+            } else {
+                " [ Test & Discover Live JSON Fields (Enter / Ctrl+T) ] "
+            };
+            lines.push(Line::raw(""));
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                Span::styled(
+                    btn_label,
+                    if btn_active {
+                        Style::default()
+                            .fg(theme.badge_fg)
+                            .bg(theme.success)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default()
+                            .fg(theme.success)
+                            .add_modifier(Modifier::BOLD)
+                    },
+                ),
+            ]));
+        }
+        1 => {
+            let auto_or = |val: &str, idx: usize| {
+                if val.is_empty() && form.active_field != idx {
+                    "(auto-detect)".to_string()
+                } else {
+                    val.to_string()
+                }
+            };
+            lines.push(field_row(
+                1,
+                "Plan Name Path",
+                auto_or(&form.plan_path, 1),
+                None,
+            ));
+            lines.push(field_row(
+                2,
+                "Balance Rem Path",
+                auto_or(&form.remaining_path, 2),
+                None,
+            ));
+            lines.push(field_row(
+                3,
+                "Balance Used",
+                auto_or(&form.used_path, 3),
+                None,
+            ));
+            lines.push(field_row(
+                4,
+                "Balance Total",
+                auto_or(&form.total_path, 4),
+                None,
+            ));
+            lines.push(field_row(5, "Currency / Unit", form.currency.clone(), None));
+            lines.push(field_row(
+                6,
+                "Quota Label",
+                if form.quota_name.is_empty() && form.active_field != 6 {
+                    "(default: Quota)".to_string()
+                } else {
+                    form.quota_name.clone()
+                },
+                None,
+            ));
+            lines.push(field_row(
+                7,
+                "Quota Rem % Path",
+                auto_or(&form.quota_pct_path, 7),
+                None,
+            ));
+            lines.push(field_row(
+                8,
+                "Quota Reset Path",
+                auto_or(&form.quota_reset_path, 8),
+                None,
+            ));
+            lines.push(field_row(
+                9,
+                "Input Tok Path",
+                auto_or(&form.input_tokens_path, 9),
+                None,
+            ));
+            lines.push(field_row(
+                10,
+                "Output Tok Path",
+                auto_or(&form.output_tokens_path, 10),
+                None,
+            ));
+            lines.push(field_row(
+                11,
+                "Requests Path",
+                auto_or(&form.requests_path, 11),
+                None,
+            ));
+        }
+        _ => {
+            lines.push(field_row(
+                1,
+                "Return Mode",
+                format!("◀ {} ▶", RETURN_MODES[form.return_mode_idx].1),
+                None,
+            ));
+            lines.push(Line::raw(""));
 
-    let mut lines = vec![
-        Line::raw(""),
-        field_row(0, "Endpoint ID", form.id.clone()),
-        field_row(1, "Label", form.label.clone()),
-        field_row(2, "Endpoint URL", form.url.clone()),
-        field_row(3, "HTTP Method", format!("◀ {} ▶", form.method())),
-        field_row(4, "Plain Config", form.endpoint_file.clone()),
-        field_row(5, ".config File", form.credential_file.clone()),
-        field_row(6, ".config Key", form.credential_key.clone()),
-        field_row(7, "Bearer Token", masked_token),
-        field_row(8, "Balance Path", bal_hint),
-        field_row(9, "Quota % Path", quota_hint),
-        field_row(10, "Return JSON", json_hint),
-        field_row(11, "Currency", form.currency.clone()),
-        field_row(12, "Cache TTL (s)", form.cache_ttl.clone()),
-        Line::raw(""),
-        Line::from(Span::styled(
-            "  Writes plain-text `.conf`, reads Bearer from `.config`, and shapes `GET /api/custom/{id}` JSON.",
-            Style::default().fg(theme.dim),
-        )),
-        Line::from(Span::styled(
-            "  [Tab/↑↓] Field   [←/→] GET/POST   [Enter] Construct & Save   [Esc] Cancel",
-            Style::default().fg(theme.accent),
-        )),
-    ];
+            match form.return_mode() {
+                "picked_fields" => {
+                    let list_focused = form.active_field == 2;
+                    let hdr_col = if list_focused {
+                        theme.accent
+                    } else {
+                        theme.dim
+                    };
+                    lines.push(Line::from(Span::styled(
+                        "  Fine-Grained Returned JSON Fields ([Space] toggle · [r] rename key · [n] add · [1/2/3] bind metric):",
+                        Style::default().fg(hdr_col),
+                    )));
 
+                    for (idx, item) in form.field_choices.iter().take(8).enumerate() {
+                        let sel = list_focused && form.picker_cursor == idx;
+                        let check = if item.enabled { "[✓]" } else { "[ ]" };
+                        let check_col = if item.enabled {
+                            theme.success
+                        } else {
+                            theme.dim
+                        };
+                        let row_bg = if sel {
+                            Style::default().bg(theme.selected_bg)
+                        } else {
+                            Style::default()
+                        };
+                        lines.push(Line::from(vec![
+                            Span::styled(
+                                if sel {
+                                    format!("  {}", theme.cursor)
+                                } else {
+                                    "    ".to_string()
+                                },
+                                row_bg.fg(theme.accent),
+                            ),
+                            Span::styled(format!("{check} "), row_bg.fg(check_col)),
+                            Span::styled(
+                                format!("{:<15}", item.alias),
+                                row_bg.fg(theme.text).add_modifier(Modifier::BOLD),
+                            ),
+                            Span::styled(
+                                format!(" <- {:<26}", item.path),
+                                row_bg.fg(theme.border_accent),
+                            ),
+                            Span::styled(format!(" {}", item.sample), row_bg.fg(theme.dim)),
+                        ]));
+                    }
+
+                    match &form.picker_edit {
+                        PickerInlineEdit::RenameAlias { buf, .. } => {
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    "    Rename output key: ",
+                                    Style::default().fg(theme.accent),
+                                ),
+                                Span::styled(
+                                    format!("{buf}▏"),
+                                    Style::default()
+                                        .fg(theme.border_accent)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                            ]));
+                        }
+                        PickerInlineEdit::AddCustomField { buf } => {
+                            lines.push(Line::from(vec![
+                                Span::styled(
+                                    "    Add `alias:dot.path`: ",
+                                    Style::default().fg(theme.accent),
+                                ),
+                                Span::styled(
+                                    format!("{buf}▏"),
+                                    Style::default()
+                                        .fg(theme.border_accent)
+                                        .add_modifier(Modifier::BOLD),
+                                ),
+                            ]));
+                        }
+                        PickerInlineEdit::None => {}
+                    }
+                }
+                "subtree_root" => {
+                    lines.push(field_row(
+                        2,
+                        "Subtree Dot-Path",
+                        form.response_root.clone(),
+                        Some("(returns only this JSON subtree)"),
+                    ));
+                }
+                "template" => {
+                    lines.push(field_row(
+                        2,
+                        "JSON Template",
+                        form.response_template.clone(),
+                        None,
+                    ));
+                }
+                _ => {
+                    lines.push(Line::from(Span::styled(
+                        "  Returns the complete upstream JSON response (with sensitive secret keys redacted).",
+                        Style::default().fg(theme.muted),
+                    )));
+                }
+            }
+
+            lines.push(Line::raw(""));
+            lines.push(Line::from(Span::styled(
+                "  Live Returned JSON Preview (`GET /api/custom/{id}` & TUI Inspector):",
+                Style::default()
+                    .fg(theme.border_accent)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            for pline in form.live_return_preview().lines().take(7) {
+                lines.push(Line::from(Span::styled(
+                    format!("    {pline}"),
+                    Style::default().fg(theme.muted),
+                )));
+            }
+        }
+    }
+
+    if let Some(status) = &form.probe_status {
+        lines.push(Line::raw(""));
+        lines.push(Line::from(Span::styled(
+            format!("  {} {status}", theme.dot),
+            Style::default().fg(theme.success),
+        )));
+    }
     if let Some(err) = &form.error {
         lines.push(Line::raw(""));
         lines.push(Line::from(Span::styled(
@@ -1604,34 +2792,46 @@ fn draw_custom_modal(f: &mut Frame, form: &CustomEndpointForm, theme: &ResolvedT
         )));
     }
 
+    lines.push(Line::raw(""));
+    lines.push(Line::from(Span::styled(
+        "  [F1-F3 / ←→ on Tab] Switch Studio Pane   [Ctrl+T] Live Probe JSON   [Enter / Ctrl+S] Save   [Esc] Close",
+        Style::default().fg(theme.accent),
+    )));
+
     let modal = Paragraph::new(lines)
         .block(
             Block::default()
                 .title(Span::styled(
-                    " Construct Custom Endpoint (Plain-Text + .config + Custom JSON) ",
+                    " Custom Endpoint Studio (Plain-Text .conf · .config Bearer · Fine-Grained Return JSON) ",
                     Style::default()
                         .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ))
                 .borders(Borders::ALL)
+                .border_type(BorderType::Rounded)
+                .padding(vlayout.modal_pad)
                 .border_style(Style::default().fg(theme.border_accent)),
         )
         .wrap(Wrap { trim: false });
     f.render_widget(modal, popup);
 }
 
-fn draw_delete_modal(f: &mut Frame, account_id: &str, theme: &ResolvedTheme) {
-    let popup = centered_rect(50, 25, f.area());
+fn draw_delete_modal(
+    f: &mut Frame,
+    account_id: &str,
+    theme: &ResolvedTheme,
+    vlayout: &ViewportLayout,
+) {
+    let popup = centered_rect(50, 26, f.area());
     f.render_widget(Clear, popup);
     let text = vec![
-        Line::raw(""),
         Line::from(Span::styled(
-            format!("  Delete account `{account_id}`?"),
-            Style::default().fg(theme.text),
+            format!("Delete account `{account_id}`?"),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         )),
         Line::raw(""),
         Line::from(Span::styled(
-            "  [y / Enter] Confirm    [n / Esc] Cancel",
+            "[y / Enter] Confirm    [n / Esc] Cancel",
             Style::default().fg(theme.error),
         )),
     ];
@@ -1644,6 +2844,8 @@ fn draw_delete_modal(f: &mut Frame, account_id: &str, theme: &ResolvedTheme) {
                     .add_modifier(Modifier::BOLD),
             ))
             .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .padding(vlayout.modal_pad)
             .border_style(Style::default().fg(theme.error)),
     );
     f.render_widget(modal, popup);
@@ -1668,17 +2870,6 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(vertical[1])[1]
 }
 
-fn render_bar(remaining_pct: f64, width: usize, theme: &ResolvedTheme) -> String {
-    let clamped = remaining_pct.clamp(0.0, 100.0);
-    let filled = ((clamped / 100.0) * width as f64).round() as usize;
-    let empty = width.saturating_sub(filled);
-    format!(
-        "[{}{}]",
-        theme.bar_fill.repeat(filled),
-        theme.bar_empty.repeat(empty)
-    )
-}
-
 fn primary_quota(snap: &UsageSnapshot) -> Option<&crate::models::QuotaWindow> {
     snap.quotas
         .iter()
@@ -1692,72 +2883,118 @@ fn primary_quota(snap: &UsageSnapshot) -> Option<&crate::models::QuotaWindow> {
         .or_else(|| snap.quotas.first())
 }
 
-fn summarize_metric(snap: &UsageSnapshot, settings: &UiSettings, theme: &ResolvedTheme) -> String {
-    // Special compact display for Poe when total points & remaining are known (e.g. `1M/1.25M (80%)`)
+fn summarize_metric_line(
+    snap: &UsageSnapshot,
+    settings: &UiSettings,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
     if snap.provider == ProviderKind::Poe {
         if let Some(b) = snap.balances.first() {
             if let (Some(rem), Some(tot)) = (b.remaining, b.total) {
                 if tot > 0.0 {
-                    let pct = ((rem / tot) * 100.0).clamp(0.0, 100.0);
-                    return format!(
-                        "{}/{} pts ({pct:.0}%)",
-                        format_number_pref(rem, settings.compact_numbers, 0),
-                        format_number_pref(tot, settings.compact_numbers, 0)
+                    let rem_frac = (rem / tot).clamp(0.0, 1.0);
+                    let mut spans = render_meter_spans(
+                        rem_frac,
+                        1.0 - rem_frac,
+                        8,
+                        &settings.meter_style,
+                        theme,
+                        false,
                     );
+                    spans.push(Span::styled(
+                        format!(
+                            " {}/{} pts",
+                            format_number_pref(rem, settings.compact_numbers, 0),
+                            format_number_pref(tot, settings.compact_numbers, 0)
+                        ),
+                        Style::default().fg(theme.text),
+                    ));
+                    return Line::from(spans);
                 }
             }
             if let Some(rem) = b.remaining {
-                return format!(
-                    "{} pts left",
-                    format_number_pref(rem, settings.compact_numbers, 0)
-                );
+                return Line::from(Span::styled(
+                    format!(
+                        "{} pts left",
+                        format_number_pref(rem, settings.compact_numbers, 0)
+                    ),
+                    Style::default().fg(theme.text),
+                ));
             }
         }
     }
 
     if let Some(q) = primary_quota(snap) {
         if let Some(rem) = q.remaining_percent {
-            return format!("{} {:>4.0}% left", render_bar(rem, 8, theme), rem);
+            let rem_frac = (rem / 100.0).clamp(0.0, 1.0);
+            let mut spans = render_meter_spans(
+                rem_frac,
+                1.0 - rem_frac,
+                9,
+                &settings.meter_style,
+                theme,
+                true,
+            );
+            spans.push(Span::styled(
+                format!(" {:>4.0}% left", rem),
+                Style::default().fg(theme.text),
+            ));
+            return Line::from(spans);
         }
         if let (Some(u), Some(l)) = (q.used, q.limit) {
-            return format!(
-                "{}/{}",
-                format_number_pref(u, settings.compact_numbers, 0),
-                format_number_pref(l, settings.compact_numbers, 0)
-            );
+            return Line::from(Span::styled(
+                format!(
+                    "{}/{}",
+                    format_number_pref(u, settings.compact_numbers, 0),
+                    format_number_pref(l, settings.compact_numbers, 0)
+                ),
+                Style::default().fg(theme.text),
+            ));
         }
     }
     if let Some(b) = snap.balances.first() {
         let is_usd = b.currency.eq_ignore_ascii_case("USD");
         let compact = settings.compact_numbers && !is_usd;
         if let Some(rem) = b.remaining {
-            return format!("{} {} rem", format_number_pref(rem, compact, 2), b.currency);
+            return Line::from(Span::styled(
+                format!("{} {} rem", format_number_pref(rem, compact, 2), b.currency),
+                Style::default().fg(theme.text),
+            ));
         }
         if let Some(used) = b.used {
-            return format!(
-                "{} {} spent",
-                format_number_pref(used, compact, 2),
-                b.currency
-            );
+            return Line::from(Span::styled(
+                format!(
+                    "{} {} spent",
+                    format_number_pref(used, compact, 2),
+                    b.currency
+                ),
+                Style::default().fg(theme.text),
+            ));
         }
     }
     if let Some(t) = &snap.tokens {
         if let Some(reqs) = t.requests {
-            return format!("{reqs} reqs");
+            return Line::from(Span::styled(
+                format!("{reqs} reqs"),
+                Style::default().fg(theme.text),
+            ));
         }
-        return format!(
-            "{} tok",
-            format_number_pref(
-                (t.input_tokens + t.output_tokens) as f64,
-                settings.compact_numbers,
-                0
-            )
-        );
+        return Line::from(Span::styled(
+            format!(
+                "{} tok",
+                format_number_pref(
+                    (t.input_tokens + t.output_tokens) as f64,
+                    settings.compact_numbers,
+                    0
+                )
+            ),
+            Style::default().fg(theme.text),
+        ));
     }
     if snap.error.is_some() {
-        return "failed".to_string();
+        return Line::from(Span::styled("failed", Style::default().fg(theme.error)));
     }
-    "—".to_string()
+    Line::from(Span::styled("—", Style::default().fg(theme.dim)))
 }
 
 fn summarize_reset(snap: &UsageSnapshot, settings: &UiSettings, now_secs: i64) -> String {
@@ -1950,14 +3187,24 @@ async fn create_custom_endpoint_via_source(
                 "label": sub.spec.label,
                 "url": sub.spec.url,
                 "method": sub.spec.method,
+                "headers": sub.spec.headers,
                 "endpoint_file": sub.endpoint_file,
                 "credential_file": sub.spec.credential_file,
                 "credential_key": sub.spec.credential_key,
                 "bearer_token": sub.bearer_token,
                 "currency": sub.spec.currency,
+                "plan_path": sub.spec.plan_path,
                 "remaining_path": sub.spec.remaining_path,
+                "used_path": sub.spec.used_path,
+                "total_path": sub.spec.total_path,
+                "quota_name": sub.spec.quota_name,
                 "quota_remaining_percent_path": sub.spec.quota_remaining_percent_path,
+                "quota_resets_at_path": sub.spec.quota_resets_at_path,
+                "input_tokens_path": sub.spec.input_tokens_path,
+                "output_tokens_path": sub.spec.output_tokens_path,
+                "requests_path": sub.spec.requests_path,
                 "response_fields": sub.spec.response_fields,
+                "response_root": sub.spec.response_root,
                 "response_template": sub.spec.response_template,
                 "cache_ttl_secs": sub.spec.cache_ttl_secs,
             });

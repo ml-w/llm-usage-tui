@@ -764,6 +764,135 @@ fn is_sensitive_key(k: &str) -> bool {
         || lower == "bearer"
 }
 
+/// Flattens a JSON payload into `(dot_path, preview_text)` pairs for the TUI interactive
+/// Return JSON Field Picker, skipping sensitive credential keys.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub fn flatten_json_paths(root: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    flatten_json_rec(root, "", 0, &mut out);
+    out
+}
+
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+fn flatten_json_rec(v: &Value, prefix: &str, depth: usize, out: &mut Vec<(String, String)>) {
+    if out.len() >= 48 || depth > 5 {
+        return;
+    }
+    match v {
+        Value::Object(map) => {
+            for (k, child) in map {
+                if is_sensitive_key(k) {
+                    continue;
+                }
+                let next = if prefix.is_empty() {
+                    k.clone()
+                } else {
+                    format!("{prefix}.{k}")
+                };
+                match child {
+                    Value::Object(_) => flatten_json_rec(child, &next, depth + 1, out),
+                    Value::Array(arr) => {
+                        let preview = format!("[array len={}]", arr.len());
+                        out.push((next.clone(), preview));
+                        if let Some(first) = arr.first() {
+                            flatten_json_rec(first, &format!("{next}.0"), depth + 1, out);
+                        }
+                    }
+                    scalar => {
+                        let txt: String = scalar.to_string().chars().take(36).collect();
+                        out.push((next, txt));
+                    }
+                }
+            }
+        }
+        Value::Array(arr) => {
+            for (idx, child) in arr.iter().take(4).enumerate() {
+                let next = if prefix.is_empty() {
+                    idx.to_string()
+                } else {
+                    format!("{prefix}.{idx}")
+                };
+                flatten_json_rec(child, &next, depth + 1, out);
+            }
+        }
+        scalar => {
+            if !prefix.is_empty() {
+                let txt: String = scalar.to_string().chars().take(36).collect();
+                out.push((prefix.to_string(), txt));
+            }
+        }
+    }
+}
+
+/// Executes a live test request from the TUI Custom Endpoint Studio (`Ctrl+T` / `Test & Discover`),
+/// returning `(sanitized_upstream_json, elapsed_ms)`.
+#[cfg_attr(not(feature = "tui"), allow(dead_code))]
+pub async fn probe_custom_endpoint(
+    client: &Client,
+    spec: &CustomEndpointSpec,
+    inline_token: Option<&str>,
+    base_dir: Option<&Path>,
+) -> Result<(Value, u128), String> {
+    let started = std::time::Instant::now();
+    if spec.url.trim().is_empty() {
+        let v = spec
+            .response_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .ok_or_else(|| "Enter an Endpoint URL first".to_string())?;
+        return Ok((sanitize_json(&v, 0), started.elapsed().as_millis()));
+    }
+
+    let token = if let Some(tok) = inline_token.map(str::trim).filter(|s| !s.is_empty()) {
+        tok.to_string()
+    } else {
+        let cred_file = if spec.credential_file.trim().is_empty() {
+            ".config"
+        } else {
+            spec.credential_file.trim()
+        };
+        let cred_key = if spec.credential_key.trim().is_empty() {
+            "BEARER_TOKEN"
+        } else {
+            spec.credential_key.trim()
+        };
+        let mut bases: Vec<&Path> = Vec::new();
+        if let Some(b) = base_dir {
+            bases.push(b);
+        }
+        bases.push(Path::new("."));
+        let dot_path = resolve_candidate_path(cred_file, &bases);
+        read_bearer_from_dot_config(&dot_path, cred_key)?
+    };
+
+    let method_upper = if spec.method.trim().is_empty() {
+        "GET".to_string()
+    } else {
+        spec.method.trim().to_ascii_uppercase()
+    };
+    let mut req = match method_upper.as_str() {
+        "POST" => client.post(spec.url.trim()),
+        _ => client.get(spec.url.trim()),
+    };
+    req = req.bearer_auth(&token);
+    for (hk, hv) in &spec.headers {
+        req = req.header(hk.as_str(), hv.as_str());
+    }
+    if method_upper == "POST" {
+        if let Some(body) = spec.body.as_deref().filter(|s| !s.trim().is_empty()) {
+            req = req
+                .header("content-type", "application/json")
+                .body(body.to_string());
+        }
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("probe request failed: {e}"))?;
+    let parsed = parse_json_response(resp).await?;
+    Ok((sanitize_json(&parsed, 0), started.elapsed().as_millis()))
+}
+
 fn sanitize_json(v: &Value, depth: usize) -> Value {
     if depth > 4 {
         return Value::String("...".to_string());
@@ -945,5 +1074,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn flattens_json_paths_and_derives_provider_labels() {
+        let sample = json!({
+            "api_key": "secret-should-be-skipped",
+            "data": {
+                "plan": "Pro",
+                "remaining_credits": 92.5,
+                "quota": { "remaining_percent": 80.0 }
+            }
+        });
+        let paths = flatten_json_paths(&sample);
+        assert!(paths.iter().all(|(k, _)| !k.contains("api_key")));
+        assert!(paths.iter().any(|(k, _)| k == "data.plan"));
+        assert!(paths.iter().any(|(k, _)| k == "data.remaining_credits"));
+
+        assert_eq!(
+            crate::models::derive_slug_and_label_from_url("https://api.together.xyz/v1/usage"),
+            Some(("together".to_string(), "Together".to_string()))
+        );
+        let existing = vec!["poe".to_string()];
+        assert_eq!(
+            crate::models::suggest_unique_id_and_label(
+                crate::models::ProviderKind::Poe,
+                &existing,
+            ),
+            ("poe-2".to_string(), "Poe 2".to_string())
+        );
     }
 }
